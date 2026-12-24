@@ -1,0 +1,9 @@
+# One .exe without the Visual C++ redistributable. The cc crate follows this for the C code (LAME) too.
+# A RUSTFLAGS environment variable would silently replace it; build.rs stops the build in that case.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# LAME is built without its C assertions: a failed one would end the program, and with it every track.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "-DNDEBUG"
+CFLAGS_x86_64_unknown_linux_gnu = "-DNDEBUG"

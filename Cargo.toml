@@ -1,0 +1,73 @@
+[workspace]
+members = [".", "testdriver"]
+default-members = ["."]
+
+[package]
+name = "ntj-tf5-multicoder"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Records every input of a Yamaha TF5 mixer to one MP3 or WAV file per channel"
+license = "Apache-2.0"
+repository = "https://github.com/ntjapps/ntj-tf5-multicoder"
+readme = "README.md"
+publish = false
+default-run = "ntj-tf5-multicoder-cli"
+
+[lib]
+name = "multicoder"
+
+[[bin]]
+name = "ntj-tf5-multicoder"
+path = "src/bin/gui/main.rs"
+
+[[bin]]
+name = "ntj-tf5-multicoder-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+clap = { version = "4", features = ["derive"] }
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
+jiff = "1"
+mp3lame-encoder = "=0.3.0"
+# LAME 4.0. 0.2.1 (LAME 4.1) leaves out the SIMD code and is about half as fast at our quality setting.
+mp3lame-sys = "=0.2.0"
+rtrb = "0.4.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+toml = "1"
+tungstenite = "0.30"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
+rfd = { version = "0.18", default-features = false }
+windows-registry = "0.6.1"
+# 0.61 on purpose: eframe and rfd already use it.
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Shutdown",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[dev-dependencies]
+egui_kittest = "0.38.1"
+symphonia = { version = "0.6", default-features = false, features = ["mp3"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

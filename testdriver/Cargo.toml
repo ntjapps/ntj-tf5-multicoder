@@ -1,0 +1,14 @@
+[package]
+name = "multicoder-testdriver"
+version = "0.1.0"
+edition = "2024"
+description = "Fake 34-channel ASIO driver for the tests; never shipped"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6.1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
