@@ -24,6 +24,10 @@ pub struct SourceEvents {
     pub reopen: bool,
     pub overload: bool,
     pub resync: bool,
+    /// The driver asked for a restart right after the start although nothing had changed; it was left running.
+    pub reset_ignored: bool,
+    /// The driver's count of samples leapt in a way that does not say how much audio is missing, if any.
+    pub count_leapt: bool,
 }
 
 /// An open device. Created, used and dropped on one thread (the engine's control thread, an STA on Windows).

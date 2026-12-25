@@ -1,4 +1,5 @@
-//! Commit hash for `--version`, and a check that the Windows program needs no Visual C++ redistributable.
+//! Commit hash for `--version`, a check that the Windows program needs no Visual C++ redistributable, and the icon
+//! and manifest of the Windows programs.
 
 use std::process::Command;
 
@@ -23,5 +24,14 @@ fn main() {
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     if target.ends_with("windows-msvc") && !features.split(',').any(|f| f == "crt-static") {
         panic!("crt-static is off: unset RUSTFLAGS, it replaces the setting in .cargo/config.toml");
+    }
+
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+        println!("cargo:rerun-if-changed=assets");
+        if let Err(error) = embed_resource::compile("assets/app.rc", embed_resource::NONE).manifest_required() {
+            panic!("assets/app.rc: {error}");
+        }
+        println!("cargo:rerun-if-changed=src/asio/guard.c");
+        cc::Build::new().file("src/asio/guard.c").compile("multicoder_guard");
     }
 }

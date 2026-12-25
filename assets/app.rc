@@ -1,0 +1,4 @@
+// Icon and manifest of the programs. Paths are relative to the package, where the build script runs.
+#pragma code_page(65001)
+1 ICON "assets/app.ico"
+1 24 "assets/app.manifest"

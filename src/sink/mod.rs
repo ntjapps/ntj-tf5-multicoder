@@ -57,6 +57,18 @@ pub trait TrackSink: Send {
     fn finish(self: Box<Self>) -> std::io::Result<()>;
 }
 
+/// Creates a file that other programs can read, but not delete, rename or change, as long as it is open.
+pub fn create_file(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
 /// Creates the file. An existing file is an error, never overwritten.
 pub fn create(path: &Path, spec: TrackSpec) -> std::io::Result<Box<dyn TrackSink>> {
     match spec.format {

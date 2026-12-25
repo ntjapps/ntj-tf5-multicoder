@@ -1,7 +1,402 @@
 //! The command line version.
 
-fn main() {
-    for name in multicoder::source::list_drivers() {
-        println!("{name}");
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use multicoder::capture::capture_ring;
+use multicoder::engine::{Command, DeviceState, Engine, Health, Origin, START_FAILED, Status, TakeConfig, Track};
+use multicoder::platform;
+use multicoder::sink::{DEFAULT_MP3_BITRATE, Format, MP3_BITRATES};
+use multicoder::source::{self, MAX_CHANNELS};
+
+/// `println!` panics when the output is gone, which happens when the console window closes.
+macro_rules! say {
+    ($($arg:tt)*) => {{ let _ = writeln!(std::io::stdout(), $($arg)*); }};
+}
+
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("MULTICODER_COMMIT"),
+    ")\nThis program uses LAME (https://lame.sourceforge.io), covered by the LGPL."
+);
+
+#[derive(Parser)]
+#[command(name = "ntj-tf5-multicoder-cli", version = VERSION, about = "Records every input of an ASIO device")]
+struct Cli {
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Lists the drivers
+    Drivers,
+    /// Prints everything a driver reports; send the output to the developer after the first try on a mixer
+    Probe {
+        #[arg(long)]
+        driver: String,
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+    },
+    /// Records until Ctrl+C, or for the given time
+    Record {
+        #[arg(long)]
+        driver: String,
+        /// Inputs, for example 1-32 or 1,2,5-8
+        #[arg(long, default_value = "1-32", value_parser = parse_channels)]
+        channels: Channels,
+        /// mp3 or wav
+        #[arg(long, default_value = "mp3", value_parser = parse_format)]
+        format: Format,
+        /// kbit/s, MP3 only
+        #[arg(long, default_value_t = DEFAULT_MP3_BITRATE, value_parser = parse_bitrate)]
+        bitrate: u32,
+        /// Folder in which the folder of the take is made
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+}
+
+/// Inputs counted from 0.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Channels(Vec<usize>);
+
+fn parse_channels(text: &str) -> Result<Channels, String> {
+    let number = |s: &str| match s.trim().parse::<usize>() {
+        Ok(n) if (1..=MAX_CHANNELS).contains(&n) => Ok(n),
+        _ => Err(format!("'{s}' is not an input from 1 to {MAX_CHANNELS}")),
+    };
+    let mut inputs = BTreeSet::new();
+    for part in text.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last) = (number(first)?, number(last)?);
+        if first > last {
+            return Err(format!("'{part}' runs backwards"));
+        }
+        inputs.extend(first - 1..last);
+    }
+    Ok(Channels(inputs.into_iter().collect()))
+}
+
+fn parse_format(text: &str) -> Result<Format, String> {
+    match text.to_ascii_lowercase().as_str() {
+        "mp3" => Ok(Format::Mp3),
+        "wav" => Ok(Format::Wav),
+        _ => Err("mp3 or wav".into()),
+    }
+}
+
+fn parse_bitrate(text: &str) -> Result<u32, String> {
+    text.parse().ok().filter(|b| MP3_BITRATES.contains(b)).ok_or_else(|| format!("one of {MP3_BITRATES:?}"))
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// The files are finished and the process may end.
+static FINISHED: AtomicBool = AtomicBool::new(false);
+
+fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+/// Ctrl+C and closing the console ask for the end instead of ending the process. Windows does not tell this program about
+/// logging off and shutting down, because it uses windows: stop the recording first.
+#[cfg(windows)]
+fn catch_interrupts() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::core::BOOL;
+
+    unsafe extern "system" fn handler(_event: u32) -> BOOL {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+        // For all but Ctrl+C the process is ended when this returns.
+        while !FINISHED.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        1
+    }
+    // SAFETY: the handler only touches atomics and sleeps, and stays valid as long as the process.
+    if unsafe { SetConsoleCtrlHandler(Some(handler), 1) } == 0 {
+        say!("warning: Ctrl+C would end the program without finishing the files");
+    }
+}
+
+#[cfg(unix)]
+fn catch_interrupts() {
+    use std::ffi::c_int;
+
+    extern "C" fn handler(_signal: c_int) {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+    unsafe extern "C" {
+        fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
+    }
+    // SIGHUP, SIGINT, SIGTERM
+    for signum in [1, 2, 15] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe { signal(signum, handler) };
+    }
+}
+
+fn main() -> ExitCode {
+    let result = match Cli::parse().action {
+        Action::Drivers => {
+            for name in source::list_drivers() {
+                say!("{name}");
+            }
+            Ok(true)
+        }
+        Action::Probe { driver, seconds } => probe(&driver, seconds).map(|()| true),
+        Action::Record { driver, channels, format, bitrate, out, seconds } => {
+            let tracks = channels.0.iter().map(|&input| Track { input, name: String::new() }).collect();
+            record(driver, TakeConfig { folder: out, tracks, format, bitrate }, seconds)
+        }
+    };
+    let code = match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "error: {e:#}");
+            ExitCode::FAILURE
+        }
+    };
+    FINISHED.store(true, Ordering::SeqCst);
+    code
+}
+
+fn dbfs(peak: u32) -> String {
+    if peak == 0 { "silent".into() } else { format!("{:.1} dBFS", 20.0 * (f64::from(peak) / 2_147_483_648.0).log10()) }
+}
+
+/// The window program keeps its driver open all the time.
+fn claim(driver: &str) -> anyhow::Result<()> {
+    let free = driver == source::TEST_SIGNAL || platform::claim_driver();
+    anyhow::ensure!(free, "TF5 Multicoder is open. Stop its recording and close it first.");
+    Ok(())
+}
+
+fn probe(driver: &str, seconds: u64) -> anyhow::Result<()> {
+    claim(driver)?;
+    catch_interrupts();
+    say!("ntj-tf5-multicoder {} ({})", env!("CARGO_PKG_VERSION"), env!("MULTICODER_COMMIT"));
+    say!("drivers: {}", source::list_drivers().join(" | "));
+    say!("opening: {driver}");
+    let _com = platform::ComApartment::new();
+    let mut device = source::open(driver, 48_000)?;
+    let info = device.info().clone();
+    say!("driver: {}", info.driver);
+    say!("sample rate: {} Hz (asked for 48000)", info.sample_rate);
+    say!("buffer: {} frames", info.buffer_frames);
+    say!("inputs: {}", info.inputs.len());
+    let channels = info.inputs.len();
+    if !(1..=MAX_CHANNELS).contains(&channels) || info.sample_rate == 0 {
+        bail!("nothing can be captured with this");
+    }
+
+    let (writer, mut reader) = capture_ring(channels, info.sample_rate as usize * 10, 1);
+    let stats = reader.stats().clone();
+    device.start(writer).context("the driver did not start")?;
+    let started = Instant::now();
+    let mut block = Vec::new();
+    let mut peaks = vec![0u32; channels];
+    let (mut gaps, mut reopens, mut overloads, mut resyncs) = (0u64, 0u64, 0u64, 0u64);
+    let (mut ignored, mut leaps) = (0u64, 0u64);
+    let (mut smallest, mut largest) = (u32::MAX, 0);
+    let mut running = true;
+    while running {
+        running = started.elapsed() < Duration::from_secs(seconds) && !interrupted();
+        let events = device.tick();
+        reopens += u64::from(events.reopen);
+        overloads += u64::from(events.overload);
+        resyncs += u64::from(events.resync);
+        ignored += u64::from(events.reset_ignored);
+        leaps += u64::from(events.count_leapt);
+        if !running {
+            device.stop();
+        }
+        while let Some(header) = reader.pop_into(&mut block) {
+            gaps += u64::from(header.gap_before > 0);
+            smallest = smallest.min(header.frames);
+            largest = largest.max(header.frames);
+            for frame in block.chunks_exact(channels) {
+                for (peak, sample) in peaks.iter_mut().zip(frame) {
+                    *peak = (*peak).max(sample.unsigned_abs());
+                }
+            }
+            block.clear();
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let frames = stats.frames.load(Ordering::Relaxed);
+    say!("ran for: {elapsed:.1} s");
+    say!("callbacks: {}", stats.blocks.load(Ordering::Relaxed));
+    say!("frames: {frames} ({:.0} per second)", frames as f64 / elapsed);
+    if largest > 0 {
+        say!("block size: {smallest} to {largest} frames");
+    }
+    say!("gaps: {gaps}, leaps of the sample count: {leaps}");
+    say!("frames lost by the driver: {}", stats.driver_gap_frames.load(Ordering::Relaxed));
+    say!("frames lost in our buffer: {}", stats.overflow_frames.load(Ordering::Relaxed));
+    say!(
+        "reset requests: {reopens}, without a reason: {ignored}, overloads: {overloads}, resynchronisations: {resyncs}"
+    );
+    say!("peak per input:");
+    for (i, (name, peak)) in info.inputs.iter().zip(peaks).enumerate() {
+        say!("  {:3}  {name:<32}  {}", i + 1, dbfs(peak));
+    }
+    Ok(())
+}
+
+/// Looks at the status until `done` returns something.
+fn wait<T>(engine: &Engine, mut done: impl FnMut(Status) -> Option<T>) -> T {
+    loop {
+        if let Some(value) = done(engine.status()) {
+            return value;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Returns false when the recording did not end as asked or a track failed.
+fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyhow::Result<bool> {
+    claim(&driver)?;
+    catch_interrupts();
+    platform::raise_priority();
+    let engine = Engine::spawn();
+    engine.send(Command::Open { driver });
+    let opening = Instant::now();
+    let info = wait(&engine, |status| match status.device {
+        DeviceState::Running(info) => Some(Ok(info)),
+        DeviceState::Lost { driver, reason } => Some(Err(anyhow::anyhow!("{driver}: {reason}"))),
+        _ if interrupted() => Some(Err(anyhow::anyhow!("interrupted"))),
+        _ if opening.elapsed() > Duration::from_secs(60) => {
+            Some(Err(anyhow::anyhow!(status.warning.unwrap_or_else(|| "the driver does not answer".into()))))
+        }
+        _ => None,
+    });
+    let info = match info {
+        Ok(info) => info,
+        Err(e) => {
+            // A driver that hangs while loading would hang the end of the process too, and there is no file to finish.
+            if !engine.shutdown_within(Duration::from_secs(2)) {
+                say!("error: {e:#}");
+                platform::end_process(1);
+            }
+            return Err(e);
+        }
+    };
+    let inputs = info.inputs.len();
+    let asked = config.tracks.len();
+    config.tracks.retain(|t| t.input < inputs);
+    if config.tracks.len() < asked {
+        say!(
+            "warning: the device has {inputs} inputs; {} of the chosen ones do not exist",
+            asked - config.tracks.len()
+        );
+    }
+    if config.tracks.is_empty() {
+        bail!("none of the chosen inputs exists");
+    }
+
+    engine.send(Command::Start { config, origin: Origin::User });
+    let starting = Instant::now();
+    wait(&engine, |status| {
+        if status.health == Health::Dead {
+            return Some(Err(anyhow::anyhow!("internal error in the recorder")));
+        }
+        if status.take.is_some() || status.last_take.is_some() || status.waiting.is_some() {
+            return Some(Ok(()));
+        }
+        let late = starting.elapsed() > Duration::from_secs(60);
+        status.warning.filter(|w| late || w.starts_with(START_FAILED)).map(|w| Err(anyhow::anyhow!(w)))
+    })?;
+
+    let started = Instant::now();
+    let mut next_line = started;
+    let mut warned = None;
+    let mut folder = None;
+    while !interrupted() && seconds.is_none_or(|s| started.elapsed() < Duration::from_secs(s)) {
+        let status = engine.status();
+        if status.warning != warned {
+            if let Some(warning) = &status.warning {
+                say!("warning: {warning}");
+            }
+            warned = status.warning.clone();
+        }
+        if status.take.is_none() && status.waiting.is_none() {
+            break;
+        }
+        if let Some(take) = &status.take {
+            if folder.as_ref() != Some(&take.folder) {
+                say!("recording {} tracks to {}", take.tracks, take.folder.display());
+                folder = Some(take.folder.clone());
+            }
+            if Instant::now() >= next_line {
+                next_line += Duration::from_secs(10);
+                let s = take.elapsed.as_secs();
+                let free = status.disk_free.map_or_else(String::new, |f| format!(", {} GB free", f / 1_000_000_000));
+                say!(
+                    "{}:{:02}:{:02}, {} frames lost, {} tracks failed{free}",
+                    s / 3600,
+                    s / 60 % 60,
+                    s % 60,
+                    take.lost_frames,
+                    take.failed.len()
+                );
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+
+    engine.send(Command::Stop { origin: Origin::User });
+    let last = wait(&engine, |status| (status.take.is_none() && status.waiting.is_none()).then_some(status.last_take));
+    let closed = engine.shutdown_within(Duration::from_secs(10));
+    let Some(last) = last else { bail!("nothing was recorded") };
+    say!("{}: {}", last.status.folder.display(), last.reason);
+    say!("length: {:.1} s, lost: {} frames", last.status.elapsed.as_secs_f64(), last.status.lost_frames);
+    for (file, reason) in &last.status.failed {
+        say!("failed: {file}: {reason}");
+    }
+    let good = last.expected && last.status.failed.is_empty();
+    if !closed {
+        say!("warning: the driver does not answer; the files are finished");
+        platform::end_process(u32::from(!good));
+    }
+    Ok(good)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_lists_and_ranges_count_from_one() {
+        assert_eq!(parse_channels("1-4"), Ok(Channels(vec![0, 1, 2, 3])));
+        assert_eq!(parse_channels("7, 2-3,3"), Ok(Channels(vec![1, 2, 6])));
+        assert_eq!(parse_channels("128"), Ok(Channels(vec![127])));
+        for bad in ["", "0", "129", "4-2", "1,", "a", "1-2-3"] {
+            assert!(parse_channels(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_listed_bitrates_are_taken() {
+        assert_eq!(parse_bitrate("320"), Ok(320));
+        assert!(parse_bitrate("200").is_err());
+    }
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 }

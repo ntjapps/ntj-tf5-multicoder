@@ -1,7 +1,8 @@
 # Manual only: Actions tab, or `gh workflow run build.yml --ref <branch or tag>`. No automatic trigger.
 # Runs on GitHub-hosted runners, which are free for this public repository.
 #
-# scope=check: format, lints and tests. scope=full: also the release build, the test with the fake ASIO driver and the zip.
+# scope=check: format, lints and tests. scope=zip: only the Windows zip, tried with the fake ASIO driver but without lints and
+# tests. scope=full: both.
 # On a tag vX.Y.Z that equals the version in Cargo.toml, scope=full also makes a DRAFT release; a person publishes it.
 name: build
 
@@ -9,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: "check = lints and tests, full = also the zip"
+        description: "check = lints and tests, full = also the zip, zip = only the Windows zip, untested"
         type: choice
-        options: [full, check]
+        options: [full, check, zip]
         default: full
 
 permissions:
@@ -27,6 +28,7 @@ env:
 
 jobs:
   linux:
+    if: inputs.scope != 'zip'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -45,14 +47,12 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         if: ${{ !cancelled() }}
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
 
   windows:
+    if: inputs.scope != 'zip'
     runs-on: windows-2025
     timeout-minutes: 45
-    outputs:
-      name: ${{ steps.pkg.outputs.name }}
-      version: ${{ steps.pkg.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,15 +65,69 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets --target $env:TARGET -- -D warnings
+      # The tests in tests/asio_*.rs run against it; on GitHub they fail instead of skipping when it is missing.
+      - name: Build and register the fake ASIO driver
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p multicoder-testdriver --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw "the test driver did not build" }
+          $dll = (Resolve-Path "target/$env:TARGET/debug/multicoder_testdriver.dll").Path
+          $run = Start-Process regsvr32.exe -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "regsvr32 failed with $($run.ExitCode)" }
       - name: Test
         if: ${{ !cancelled() }}
-        run: cargo test --locked --workspace --target $env:TARGET
+        run: cargo test --locked --workspace --no-fail-fast --target $env:TARGET
+
+  # Beside the tests, not after them, so that the zip is there sooner. A release needs all jobs to pass.
+  windows-zip:
+    if: inputs.scope != 'check'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    outputs:
+      name: ${{ steps.pkg.outputs.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build release
-        if: inputs.scope == 'full'
         run: cargo build --locked --release --target $env:TARGET
+      # The program that goes into the zip records from the fake 34-channel driver, as it would from a mixer.
+      - name: Try the finished program
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p multicoder-testdriver --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw "the test driver did not build" }
+          $dll = (Resolve-Path "target/$env:TARGET/debug/multicoder_testdriver.dll").Path
+          $run = Start-Process regsvr32.exe -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
+          if ($run.ExitCode -ne 0) { throw "regsvr32 failed with $($run.ExitCode)" }
+          $cli = "target/$env:TARGET/release/ntj-tf5-multicoder-cli.exe"
+          & $cli drivers
+          & $cli probe --driver "Multicoder Test Driver" --seconds 3
+          if ($LASTEXITCODE -ne 0) { throw "probe failed" }
+          foreach ($format in 'mp3', 'wav') {
+            $out = "$env:RUNNER_TEMP/try-$format"
+            & $cli record --driver "Multicoder Test Driver" --channels 1-34 --format $format --out $out --seconds 8
+            if ($LASTEXITCODE -ne 0) { throw "record failed" }
+            $files = Get-ChildItem $out -Recurse -Filter "*.$format"
+            Get-ChildItem $out -Recurse -Filter take.txt | Get-Content
+            if ($files.Count -ne 34) { throw "$($files.Count) files instead of 34" }
+            $sizes = $files | Select-Object -ExpandProperty Length -Unique
+            if (@($sizes).Count -ne 1) { throw "the $format files differ in length: $sizes" }
+            if ($sizes -lt 100000) { throw "the $format files are too short: $sizes" }
+          }
+          # The runner has no graphics card, so the window may be replaced by a message. Either way the program must load and stay.
+          $gui = Start-Process "target/$env:TARGET/release/ntj-tf5-multicoder.exe" -PassThru
+          Start-Sleep -Seconds 8
+          if ($gui.HasExited) { throw "the window program ended by itself with $($gui.ExitCode)" }
+          Stop-Process -Id $gui.Id
       - name: Package
         id: pkg
-        if: inputs.scope == 'full'
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
@@ -87,12 +141,12 @@ jobs:
           Copy-Item "target/$env:TARGET/release/ntj-tf5-multicoder.exe", "target/$env:TARGET/release/ntj-tf5-multicoder-cli.exe" $dir
           Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md $dir
           Copy-Item -Recurse licenses $dir
+          python scripts/third_party.py "$dir/licenses/THIRD-PARTY.txt"
+          if ($LASTEXITCODE -ne 0) { throw "the licence texts could not be collected" }
           Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
           (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
           "name=$name" >> $env:GITHUB_OUTPUT
-          "version=$ver" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.scope == 'full'
         with:
           name: ${{ steps.pkg.outputs.name }}
           path: dist/${{ steps.pkg.outputs.name }}.zip*
@@ -100,7 +154,7 @@ jobs:
           retention-days: 1
 
   draft-release:
-    needs: [linux, windows]
+    needs: [linux, windows, windows-zip]
     if: inputs.scope == 'full' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -109,7 +163,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.windows.outputs.name }}
+          name: ${{ needs.windows-zip.outputs.name }}
           path: files
       - name: Create the draft release
         env:

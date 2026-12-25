@@ -7,7 +7,7 @@ name = "ntj-tf5-multicoder"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Records every input of a Yamaha TF5 mixer to one MP3 or WAV file per channel"
+description = "Records a Yamaha TF5 mixer over USB: every channel to its own MP3 or WAV file"
 license = "Apache-2.0"
 repository = "https://github.com/ntjapps/ntj-tf5-multicoder"
 readme = "README.md"
@@ -52,6 +52,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_Environment",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_Shutdown",
@@ -60,6 +61,7 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [build-dependencies]
+cc = "1"
 embed-resource = "3"
 
 [dev-dependencies]
