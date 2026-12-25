@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -95,13 +96,17 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// `%APPDATA%\ntj-tf5-multicoder\settings.toml`; elsewhere (tests, development) under `XDG_CONFIG_HOME` or `~/.config`.
+    /// `ntj-tf5-multicoder/settings.toml` in `%APPDATA%`, in `~/Library/Application Support` on macOS, and elsewhere in
+    /// `XDG_CONFIG_HOME` or `~/.config`.
     pub fn path() -> Option<PathBuf> {
         let base = if cfg!(windows) {
             std::env::var_os("APPDATA").map(PathBuf::from)
+        } else if cfg!(target_os = "macos") {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
         } else {
             std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute())
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         }?;
         if base.as_os_str().is_empty() {
@@ -127,11 +132,15 @@ impl Settings {
     }
 
     pub fn load_from(path: &Path) -> (Settings, Option<String>) {
-        let bytes = match fs::read(path) {
+        let bytes = match read(path) {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), None),
             Err(e) => {
-                let warning = format!("The settings file could not be read ({e}); defaults are used.");
+                set_unread(path);
+                let warning = format!(
+                    "The settings file could not be read ({e}); defaults are used. Start the program again to try once \
+                     more. The old file is kept when you change something."
+                );
                 return (Settings::default(), Some(warning));
             }
         };
@@ -148,12 +157,15 @@ impl Settings {
                 (settings, (!notes.is_empty()).then(|| notes.join(" ")))
             }
             Err(reason) => {
-                let warning = match keep_aside(path) {
+                let warning = match keep_aside(path, "damaged") {
                     Some(to) => format!(
                         "The settings file was damaged ({reason}). It was kept as {}; defaults are used.",
                         to.display()
                     ),
-                    None => format!("The settings file was damaged ({reason}); defaults are used."),
+                    None => {
+                        set_unread(path);
+                        format!("The settings file was damaged ({reason}); defaults are used.")
+                    }
                 };
                 (Settings::default(), Some(warning))
             }
@@ -165,6 +177,15 @@ impl Settings {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
+        let mut unread = UNREAD.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = unread.iter().position(|p| p == path) {
+            // These are the defaults and not what the user has set up over months.
+            if path.exists() && keep_aside(path, "old").is_none() {
+                return Err(io::Error::other("the old settings file is in use"));
+            }
+            unread.remove(at);
+        }
+        drop(unread);
         let text = toml::to_string_pretty(self).map_err(io::Error::other)?;
         let mut tmp = path.as_os_str().to_owned();
         tmp.push(".tmp");
@@ -220,27 +241,38 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Another program (a virus scanner, a backup) may hold the target for a moment on Windows.
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
-    let mut last = None;
-    for attempt in 0..4 {
-        if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| io::Error::other("rename failed")))
+/// Settings files whose content is not known. The next save must not write over them.
+static UNREAD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn set_unread(path: &Path) {
+    UNREAD.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_owned());
 }
 
-/// Renames a damaged file to `settings.damaged.toml` (or `-2`, `-3`, ...), never over an earlier one.
-fn keep_aside(path: &Path) -> Option<PathBuf> {
+/// Another program (a virus scanner, a backup) may hold the file for a moment on Windows.
+fn retry<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..3 {
+        match action() {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(60)),
+            result => return result,
+        }
+    }
+    action()
+}
+
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    retry(|| fs::read(path))
+}
+
+fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    retry(|| fs::rename(from, to))
+}
+
+/// Renames a file to `settings.damaged.toml` (or `-2`, `-3`, ...), never over an earlier one.
+fn keep_aside(path: &Path, why: &str) -> Option<PathBuf> {
     let dir = path.parent()?;
     let stem = path.file_stem()?.to_string_lossy().into_owned();
     for n in 1..100 {
-        let name = if n == 1 { format!("{stem}.damaged.toml") } else { format!("{stem}.damaged-{n}.toml") };
+        let name = if n == 1 { format!("{stem}.{why}.toml") } else { format!("{stem}.{why}-{n}.toml") };
         let target = dir.join(name);
         if !target.exists() && fs::rename(path, &target).is_ok() {
             return Some(target);
@@ -278,6 +310,21 @@ mod tests {
         let (s, w) = Settings::load_from(&d.path().join("none.toml"));
         assert_eq!(s, Settings::default());
         assert!(w.is_none());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over() {
+        let d = dir();
+        let path = d.path().join("settings.toml");
+        // A folder in its place cannot be read, on every system.
+        fs::create_dir(&path).unwrap();
+        let (s, warning) = Settings::load_from(&path);
+        assert!(warning.unwrap().contains("could not be read"));
+        s.save_to(&path).unwrap();
+        assert!(d.path().join("settings.old.toml").is_dir());
+        s.save_to(&path).unwrap();
+        assert!(!d.path().join("settings.old-2.toml").exists(), "only once");
+        assert_eq!(Settings::load_from(&path), (s, None));
     }
 
     #[test]

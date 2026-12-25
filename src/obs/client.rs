@@ -87,12 +87,14 @@ fn refused(reason: impl Into<String>) -> End {
 /// Connects again and again, with a growing pause, until `stop` is closed.
 pub(super) fn run(settings: &ObsSettings, report: &Report, stop: &Receiver<()>) {
     let mut pause = FIRST_PAUSE;
+    let mut lost_at = None;
     loop {
         let mut connected = false;
-        let End::Failed { reason, slow } = session(settings, report, stop, &mut connected) else { return };
+        let End::Failed { reason, slow } = session(settings, report, stop, lost_at, &mut connected) else { return };
         report.set(ObsState::Failed { reason });
         if connected {
             report.send(ObsEvent::Disconnected);
+            lost_at = Some(Instant::now());
             pause = FIRST_PAUSE;
         }
         let wait = if slow { LONGEST_PAUSE } else { pause };
@@ -123,11 +125,19 @@ enum Phase {
 }
 
 /// One connection from start to end. `connected` is set once `ObsEvent::Connected` was sent.
-fn session(settings: &ObsSettings, report: &Report, stop: &Receiver<()>, connected: &mut bool) -> End {
+/// `lost_at` is when the one before ended.
+fn session(
+    settings: &ObsSettings,
+    report: &Report,
+    stop: &Receiver<()>,
+    lost_at: Option<Instant>,
+    connected: &mut bool,
+) -> End {
     let Err(end) = connect(settings, stop).and_then(|(stream, address)| {
         let deadline = Instant::now() + GREETING_LIMIT;
         let socket = handshake(stream, address, stop, deadline)?;
-        Connection { socket, settings, report, phase: Phase::Hello, ask_at: None }.talk(stop, deadline, connected)
+        Connection { socket, settings, report, phase: Phase::Hello, ask_at: None, lost_at }
+            .talk(stop, deadline, connected)
     });
     end
 }
@@ -182,6 +192,7 @@ struct Connection<'a> {
     phase: Phase,
     /// When to ask for the recording status again.
     ask_at: Option<Instant>,
+    lost_at: Option<Instant>,
 }
 
 impl Connection<'_> {
@@ -276,7 +287,15 @@ impl Connection<'_> {
                     self.phase = Phase::Following { recording };
                     *connected = true;
                     self.report.set(ObsState::Connected { recording });
-                    self.report.send(ObsEvent::Connected { recording });
+                    // Milliseconds. A recording shorter than the time without a link is not the one from before.
+                    let length = data["responseData"]["outputDuration"].as_u64().map(Duration::from_millis);
+                    let new = self.lost_at.is_some_and(|at| length.is_some_and(|length| length < at.elapsed()));
+                    if recording && new {
+                        self.report.send(ObsEvent::Connected { recording: false });
+                        self.report.send(ObsEvent::RecordingStarted);
+                    } else {
+                        self.report.send(ObsEvent::Connected { recording });
+                    }
                 } else if status["code"].as_u64() == Some(NOT_READY) {
                     self.ask_at = Some(Instant::now() + FIRST_PAUSE);
                 } else {

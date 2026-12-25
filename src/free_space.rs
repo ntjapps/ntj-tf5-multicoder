@@ -1,19 +1,19 @@
-//! Free disk space, asked on a thread of its own: a network drive that has gone answers only after many seconds.
+//! What is asked about a disk, on a thread of its own: a network drive that has gone answers only after many seconds.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
-pub type Ask = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+pub type Ask<T> = Arc<dyn Fn(&Path) -> T + Send + Sync>;
 
-pub struct FreeSpace {
-    ask: Ask,
-    running: Option<(PathBuf, Receiver<Option<u64>>)>,
+pub struct FreeSpace<T> {
+    ask: Ask<T>,
+    running: Option<(PathBuf, Receiver<T>)>,
 }
 
-impl FreeSpace {
-    pub fn new(ask: Ask) -> Self {
+impl<T: Default + Send + 'static> FreeSpace<T> {
+    pub fn new(ask: Ask<T>) -> Self {
         Self { ask, running: None }
     }
 
@@ -33,13 +33,13 @@ impl FreeSpace {
         }
     }
 
-    /// The answer to the last question, once: the path and the free bytes, `None` when unknown.
-    pub fn answer(&mut self) -> Option<(PathBuf, Option<u64>)> {
-        let free = match self.running.as_ref()?.1.try_recv() {
-            Ok(free) => free,
+    /// The answer to the last question, once, with its path. A question that failed has the default answer.
+    pub fn answer(&mut self) -> Option<(PathBuf, T)> {
+        let answer = match self.running.as_ref()?.1.try_recv() {
+            Ok(answer) => answer,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Disconnected) => T::default(),
         };
-        self.running.take().map(|(path, _)| (path, free))
+        self.running.take().map(|(path, _)| (path, answer))
     }
 }

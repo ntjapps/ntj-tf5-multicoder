@@ -1,10 +1,13 @@
 //! One loaded driver and its stream.
 //!
-//! The driver's callbacks carry no pointer of ours, so the stream they feed is in a static and only one driver can be
-//! open at a time. A callback counts itself in `INSIDE` before it looks at `ACTIVE`; `stop` clears `ACTIVE` and then
-//! waits for the count to reach zero before anything is freed. Both use `SeqCst`, so one of the two sees the other.
+//! The driver's callbacks carry no pointer of ours and do not say which driver calls. So every loaded driver gets
+//! functions of its own, which lead to its `Line` in a static; the line of a driver that had to be left behind is never
+//! used again. Only one driver can be open at a time.
+//!
+//! A callback counts itself in `inside` of its line before it looks at `active`; `stop` clears `active` and then waits
+//! for the count to reach zero before anything is freed. Both use `SeqCst`, so one of the two sees the other.
 
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{NonNull, null, null_mut};
@@ -17,6 +20,9 @@ use windows_sys::Win32::Foundation::{E_NOINTERFACE, HWND};
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
 };
@@ -26,18 +32,11 @@ use super::abi::{self, BufferInfo, Callbacks, ChannelInfo, IAsio, Split64, Time,
 use super::sample::Format;
 use super::{direct, guard, registry};
 use crate::capture::CaptureWriter;
+use crate::positions::{Before, Positions};
 use crate::source::{MAX_CHANNELS, Source, SourceEvents, StreamInfo};
 
 /// Longest buffer that is taken seriously, in frames.
 const MAX_FRAMES: usize = 1 << 16;
-/// The sample position is believed after so many blocks in a row that followed each other exactly. A driver that counts
-/// in its own way never gets there, and no silence is put into good audio because of it.
-const TRUST: u32 = 3;
-/// A longer jump of the position is not lost audio but a driver that restarted its count: with no callback for so
-/// long, the engine has opened the driver again long before.
-const MAX_GAP_SECONDS: u64 = 60;
-/// After so many exact blocks (a second or two) the count is known to be good, and a leap in it means something.
-const PROVEN: u32 = 100;
 /// Some drivers ask for a restart each time they are started. A request in this time counts only if something changed.
 const SETTLING: Duration = Duration::from_secs(5);
 /// A stream without any callback for this long was not merely stopped early.
@@ -45,22 +44,105 @@ const DUMB: Duration = Duration::from_millis(1500);
 const NO_RATE: u64 = u64::MAX;
 
 static OPEN: AtomicBool = AtomicBool::new(false);
-static ACTIVE: AtomicPtr<Stream> = AtomicPtr::new(null_mut());
-static INSIDE: AtomicUsize = AtomicUsize::new(0);
-static REOPEN: AtomicBool = AtomicBool::new(false);
-/// A callback panicked: nothing arrives any more until the driver is opened again.
-static BROKEN: AtomicBool = AtomicBool::new(false);
-static LEAPT: AtomicBool = AtomicBool::new(false);
 /// Whether two silent outputs are created besides the inputs. Changes when a start without callbacks shows that the
 /// other way may be the right one for this driver.
 static WITH_OUTPUTS: AtomicBool = AtomicBool::new(false);
-static RESYNC: AtomicBool = AtomicBool::new(false);
-static OVERLOAD: AtomicBool = AtomicBool::new(false);
-/// Bits of the last sample rate the driver reported, or `NO_RATE`.
-static REPORTED_RATE: AtomicU64 = AtomicU64::new(NO_RATE);
 
-static CALLBACKS: Callbacks =
-    Callbacks { buffer_switch, sample_rate_did_change, asio_message, buffer_switch_time_info };
+/// Where the callbacks of one driver lead.
+struct Line {
+    taken: AtomicBool,
+    /// The running stream, or null.
+    active: AtomicPtr<Stream>,
+    /// Callbacks that may be using it.
+    inside: AtomicUsize,
+    reopen: AtomicBool,
+    /// A callback panicked: nothing arrives any more until the driver is opened again.
+    broken: AtomicBool,
+    leapt: AtomicBool,
+    resync: AtomicBool,
+    overload: AtomicBool,
+    /// Bits of the last sample rate the driver reported, or `NO_RATE`.
+    rate: AtomicU64,
+}
+
+/// Each driver that is left behind costs one. Far more than a service can use up, unless something is badly broken.
+const LINE_COUNT: usize = 64;
+static LINES: [Line; LINE_COUNT] = [const { Line::new() }; LINE_COUNT];
+
+macro_rules! callback_tables {
+    ($($number:literal)*) => { [$(callbacks::<$number>()),*] };
+}
+#[rustfmt::skip]
+static CALLBACKS: [Callbacks; LINE_COUNT] = callback_tables!(
+     0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+    32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+);
+
+const fn callbacks<const LINE: usize>() -> Callbacks {
+    Callbacks {
+        buffer_switch: buffer_switch::<LINE>,
+        sample_rate_did_change: sample_rate_did_change::<LINE>,
+        asio_message: asio_message::<LINE>,
+        buffer_switch_time_info: buffer_switch_time_info::<LINE>,
+    }
+}
+
+impl Line {
+    const fn new() -> Self {
+        Self {
+            taken: AtomicBool::new(false),
+            active: AtomicPtr::new(null_mut()),
+            inside: AtomicUsize::new(0),
+            reopen: AtomicBool::new(false),
+            broken: AtomicBool::new(false),
+            leapt: AtomicBool::new(false),
+            resync: AtomicBool::new(false),
+            overload: AtomicBool::new(false),
+            rate: AtomicU64::new(NO_RATE),
+        }
+    }
+
+    /// Forgets what was reported about an earlier stream.
+    fn clear(&self) {
+        for flag in [&self.reopen, &self.broken, &self.leapt, &self.resync, &self.overload] {
+            flag.store(false, SeqCst);
+        }
+        self.rate.store(NO_RATE, SeqCst);
+    }
+}
+
+/// The right to use the line with this number, given back on drop.
+struct Claim {
+    number: usize,
+    /// A driver that was left behind may still call: nobody else gets its line.
+    keep: bool,
+}
+
+impl Claim {
+    fn take() -> anyhow::Result<Self> {
+        let number = LINES
+            .iter()
+            .position(|line| !line.taken.swap(true, SeqCst))
+            .context("the driver has crashed too many times; close this program and start it again")?;
+        Ok(Self { number, keep: false })
+    }
+
+    fn line(&self) -> &'static Line {
+        &LINES[self.number]
+    }
+
+    fn callbacks(&self) -> &'static Callbacks {
+        &CALLBACKS[self.number]
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.line().taken.store(false, SeqCst);
+        }
+    }
+}
 
 /// What the callback works on.
 struct Stream {
@@ -89,65 +171,10 @@ struct State {
     positions: Positions,
 }
 
-/// Finds lost audio from the driver's sample position.
-struct Positions {
-    /// Blocks in a row that began where the last one ended.
-    exact: u32,
-    expected: u64,
-    limit: u64,
-    /// Position and clock of the last block of a proven count.
-    proven: Option<(u64, u64)>,
-}
-
-/// What a block's position says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Before {
-    /// It follows the last one, or the count is not to be trusted.
-    Nothing,
-    Lost(u64),
-    /// The count was good until now; how much is missing cannot be told.
-    Unknown,
-}
-
-impl Positions {
-    fn new(limit: u64) -> Self {
-        Self { exact: 0, expected: 0, limit, proven: None }
-    }
-
-    /// What is missing before the block at `position`. `clock` is the time in frames, from any start.
-    fn before(&mut self, position: Option<u64>, frames: u64, clock: u64) -> Before {
-        let Some(position) = position else {
-            // No position for this block: take it that it follows the last one.
-            self.expected = self.expected.wrapping_add(frames);
-            return Before::Nothing;
-        };
-        let jump = position.wrapping_sub(self.expected);
-        self.expected = position.wrapping_add(frames);
-        if jump == 0 {
-            self.exact = self.exact.saturating_add(1);
-            if self.exact >= PROVEN {
-                self.proven = Some((position, clock));
-            }
-            return Before::Nothing;
-        }
-        // Drivers lose whole buffers; less than half of one is a counter that is not exact.
-        let possible = jump >= frames.div_ceil(2) && jump <= self.limit;
-        // After a loss that was believed a second one may follow at once. Any more must agree with the clock.
-        let in_time =
-            self.proven.is_some_and(|(p, c)| position.wrapping_sub(p).abs_diff(clock.wrapping_sub(c)) <= 2 * frames);
-        if possible && (self.exact >= TRUST || in_time) {
-            self.exact = if self.exact > TRUST { TRUST } else { 0 };
-            return Before::Lost(jump);
-        }
-        self.exact = 0;
-        if self.proven.take().is_some() { Before::Unknown } else { Before::Nothing }
-    }
-}
-
 impl Stream {
     /// # Safety
     /// Only from a callback of the driver, with `time` null or the pointer it was given.
-    unsafe fn block(&self, index: i32, time: *const Time) {
+    unsafe fn block(&self, line: &Line, index: i32, time: *const Time) {
         // A driver that calls again before the last call returned: that block is dropped, and its sample position
         // shows the loss.
         if self.busy.swap(true, Acquire) {
@@ -165,7 +192,7 @@ impl Stream {
         if let Some(info) = info
             && info.flags & changed == changed
         {
-            REPORTED_RATE.store(info.sample_rate.to_bits(), SeqCst);
+            line.rate.store(info.sample_rate.to_bits(), SeqCst);
         }
         self.called.store(true, SeqCst);
         let clock = (self.created.elapsed().as_secs_f64() * self.rate) as u64;
@@ -173,7 +200,7 @@ impl Stream {
             Before::Nothing => 0,
             Before::Lost(frames) => frames,
             Before::Unknown => {
-                LEAPT.store(true, SeqCst);
+                line.leapt.store(true, SeqCst);
                 0
             }
         };
@@ -202,36 +229,46 @@ impl Stream {
 
 /// # Safety
 /// As for `Stream::block`.
-unsafe fn deliver(index: i32, time: *const Time) {
-    INSIDE.fetch_add(1, SeqCst);
-    // SAFETY: a stream that `ACTIVE` still holds is not freed while `INSIDE` counts us.
-    if let Some(stream) = unsafe { ACTIVE.load(SeqCst).as_ref() } {
+unsafe fn deliver(line: &Line, index: i32, time: *const Time) {
+    line.inside.fetch_add(1, SeqCst);
+    // SAFETY: a stream that `active` still holds is not freed while `inside` counts us.
+    if let Some(stream) = unsafe { line.active.load(SeqCst).as_ref() } {
         // A panic must not reach the driver. The stream stays `busy`, and the engine opens the driver again.
         // SAFETY: passed on from the caller.
-        if catch_unwind(AssertUnwindSafe(|| unsafe { stream.block(index, time) })).is_err() {
-            BROKEN.store(true, SeqCst);
+        if catch_unwind(AssertUnwindSafe(|| unsafe { stream.block(line, index, time) })).is_err() {
+            line.broken.store(true, SeqCst);
         }
     }
-    INSIDE.fetch_sub(1, SeqCst);
+    line.inside.fetch_sub(1, SeqCst);
 }
 
-unsafe extern "system" fn buffer_switch(index: i32, _direct: i32) {
+unsafe extern "system" fn buffer_switch<const LINE: usize>(index: i32, _direct: i32) {
     // SAFETY: called by the driver.
-    unsafe { deliver(index, null()) }
+    unsafe { deliver(&LINES[LINE], index, null()) }
 }
 
-unsafe extern "system" fn buffer_switch_time_info(time: *mut Time, index: i32, _direct: i32) -> *mut Time {
+unsafe extern "system" fn buffer_switch_time_info<const LINE: usize>(
+    time: *mut Time,
+    index: i32,
+    _direct: i32,
+) -> *mut Time {
     // SAFETY: called by the driver.
-    unsafe { deliver(index, time) }
+    unsafe { deliver(&LINES[LINE], index, time) }
     null_mut()
 }
 
-unsafe extern "system" fn sample_rate_did_change(rate: f64) {
-    REPORTED_RATE.store(rate.to_bits(), SeqCst);
+unsafe extern "system" fn sample_rate_did_change<const LINE: usize>(rate: f64) {
+    LINES[LINE].rate.store(rate.to_bits(), SeqCst);
 }
 
 /// The driver may call this from any thread, also while it is being set up: only flags are set here.
-unsafe extern "system" fn asio_message(which: i32, value: i32, _message: *mut c_void, _opt: *mut f64) -> i32 {
+unsafe extern "system" fn asio_message<const LINE: usize>(
+    which: i32,
+    value: i32,
+    _message: *mut c_void,
+    _opt: *mut f64,
+) -> i32 {
+    let line = &LINES[LINE];
     match which {
         selector::SELECTOR_SUPPORTED => i32::from(matches!(
             value,
@@ -245,20 +282,20 @@ unsafe extern "system" fn asio_message(which: i32, value: i32, _message: *mut c_
         )),
         selector::ENGINE_VERSION => 2,
         selector::RESET_REQUEST => {
-            REOPEN.store(true, SeqCst);
+            line.reopen.store(true, SeqCst);
             1
         }
         // Answering "no" makes the driver send a reset request; not every driver does.
         selector::BUFFER_SIZE_CHANGE => {
-            REOPEN.store(true, SeqCst);
+            line.reopen.store(true, SeqCst);
             0
         }
         selector::RESYNC_REQUEST => {
-            RESYNC.store(true, SeqCst);
+            line.resync.store(true, SeqCst);
             1
         }
         selector::OVERLOAD => {
-            OVERLOAD.store(true, SeqCst);
+            line.overload.store(true, SeqCst);
             1
         }
         selector::LATENCIES_CHANGED | selector::SUPPORTS_TIME_INFO => 1,
@@ -341,15 +378,24 @@ fn text(chars: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).trim().to_owned()
 }
 
+/// What a call returns when the driver crashed in it, or in an earlier one. No driver uses this number.
+const CRASHED: i32 = i32::MIN;
+
 /// The COM object, released on drop.
 struct Driver {
     object: NonNull<IAsio>,
+    claim: Claim,
+    /// It was given our callbacks.
+    connected: bool,
     /// Set when a callback hangs inside it, or when it crashed: nothing may be called on it any more.
-    abandoned: bool,
+    abandoned: Cell<bool>,
+    /// Any function in its DLL, read while the object is known to be good.
+    code: *const c_void,
 }
 
 impl Driver {
     fn load(name: &str, window: HWND) -> anyhow::Result<Self> {
+        let claim = Claim::take()?;
         let class = registry::find(name)?;
         let mut object: *mut c_void = null_mut();
         // SAFETY: valid pointers; ASIO drivers use their class id as interface id.
@@ -361,9 +407,12 @@ impl Driver {
                 .context("the driver could not be loaded")?,
             _ => bail!("the driver could not be loaded (0x{result:08x})"),
         };
-        let driver = Self { object: object.cast(), abandoned: false };
-        // SAFETY: a live driver.
-        if unsafe { (driver.vtbl().init)(driver.this(), window) } == abi::FALSE {
+        let mut driver =
+            Self { object: object.cast(), claim, connected: false, abandoned: Cell::new(false), code: null() };
+        driver.code = driver.vtbl().release as _;
+        // SAFETY: the function takes the window.
+        let result = unsafe { driver.call(driver.vtbl().init as _, [window as usize, 0, 0, 0]) };
+        if result == abi::FALSE || result == CRASHED {
             bail!(
                 "the driver did not start: {}. Is the mixer on and connected, and is no other program using it?",
                 driver.last_error()
@@ -381,35 +430,71 @@ impl Driver {
         unsafe { &*(*self.this()).vtbl }
     }
 
+    /// Every call from our own thread goes through here: a driver whose device is gone may crash in any of them.
+    ///
+    /// # Safety
+    /// `function` is from `vtbl` and takes the driver and then up to four of these arguments, all valid for it.
+    unsafe fn call(&self, function: *const c_void, arguments: [usize; 4]) -> i32 {
+        if self.abandoned.get() {
+            return CRASHED;
+        }
+        // SAFETY: a live driver, and the caller's promise.
+        self.survived(unsafe { guard::call(function, self.this().cast(), arguments) })
+    }
+
+    /// # Safety
+    /// As for `call`, for a function that takes a sample rate.
+    unsafe fn call_with_rate(&self, function: *const c_void, rate: f64) -> i32 {
+        if self.abandoned.get() {
+            return CRASHED;
+        }
+        // SAFETY: a live driver, and the caller's promise.
+        self.survived(unsafe { guard::call_with_rate(function, self.this().cast(), rate) })
+    }
+
+    fn survived(&self, result: Option<i32>) -> i32 {
+        result.unwrap_or_else(|| {
+            self.abandon();
+            CRASHED
+        })
+    }
+
     fn last_error(&self) -> String {
         let mut message = [0; 512];
         // SAFETY: the specification asks for 124 bytes.
-        unsafe { (self.vtbl().get_error_message)(self.this(), message.as_mut_ptr()) };
+        unsafe { self.call(self.vtbl().get_error_message as _, [message.as_mut_ptr() as usize, 0, 0, 0]) };
+        if self.abandoned.get() {
+            return "it crashed".to_owned();
+        }
         let message = text(&message);
         if message.is_empty() { "no reason given".to_owned() } else { message }
     }
 
     fn check(&self, result: i32, what: &str) -> anyhow::Result<()> {
+        ensure!(result != CRASHED, "the driver crashed and could not {what}");
         ensure!(result == abi::OK, "the driver could not {what}: {} (error {result})", self.last_error());
         Ok(())
     }
 
     /// Number of inputs and outputs.
     fn channels(&self) -> anyhow::Result<(usize, usize)> {
-        let (mut inputs, mut outputs) = (0, 0);
-        // SAFETY: a live driver and two places for the result.
-        let result = unsafe { (self.vtbl().get_channels)(self.this(), &mut inputs, &mut outputs) };
+        let (mut inputs, mut outputs) = (0_i32, 0_i32);
+        let places = [&raw mut inputs as usize, &raw mut outputs as usize, 0, 0];
+        // SAFETY: two places for the result.
+        let result = unsafe { self.call(self.vtbl().get_channels as _, places) };
         self.check(result, "say how many channels it has")?;
         Ok((inputs.max(0) as usize, outputs.max(0) as usize))
     }
 
     /// The buffer size set in the driver's panel.
     fn buffer_frames(&self) -> anyhow::Result<usize> {
-        let (mut min, mut max, mut preferred, mut granularity) = (0, 0, 0, 0);
-        // SAFETY: a live driver and four places for the result.
-        let result =
-            unsafe { (self.vtbl().get_buffer_size)(self.this(), &mut min, &mut max, &mut preferred, &mut granularity) };
+        // Smallest, largest, preferred, and the steps between.
+        let mut sizes = [0_i32; 4];
+        let places = sizes.each_mut().map(|size| std::ptr::from_mut(size) as usize);
+        // SAFETY: four places for the result.
+        let result = unsafe { self.call(self.vtbl().get_buffer_size as _, places) };
         self.check(result, "say its buffer size")?;
+        let preferred = sizes[2];
         usize::try_from(preferred)
             .ok()
             .filter(|frames| (1..=MAX_FRAMES).contains(frames))
@@ -417,75 +502,77 @@ impl Driver {
     }
 
     fn sample_rate(&self) -> anyhow::Result<f64> {
-        let mut rate = 0.0;
-        // SAFETY: a live driver and a place for the result.
-        let result = unsafe { (self.vtbl().get_sample_rate)(self.this(), &mut rate) };
+        let mut rate = 0.0_f64;
+        // SAFETY: a place for the result.
+        let result = unsafe { self.call(self.vtbl().get_sample_rate as _, [&raw mut rate as usize, 0, 0, 0]) };
         self.check(result, "say its sample rate (is its clock there?)")?;
         Ok(rate)
     }
 
     /// True when the driver took the rate.
     fn set_sample_rate(&self, rate: f64) -> bool {
-        // SAFETY: a live driver.
+        // SAFETY: both functions take a rate.
         unsafe {
-            (self.vtbl().can_sample_rate)(self.this(), rate) == abi::OK
-                && (self.vtbl().set_sample_rate)(self.this(), rate) == abi::OK
+            self.call_with_rate(self.vtbl().can_sample_rate as _, rate) == abi::OK
+                && self.call_with_rate(self.vtbl().set_sample_rate as _, rate) == abi::OK
         }
     }
 
     fn channel_info(&self, channel: i32, is_input: bool) -> anyhow::Result<ChannelInfo> {
         let is_input = if is_input { abi::TRUE } else { abi::FALSE };
         let mut info = ChannelInfo { channel, is_input, is_active: 0, group: 0, sample_type: -1, name: [0; 32] };
-        // SAFETY: a live driver and a structure with the question filled in.
-        let result = unsafe { (self.vtbl().get_channel_info)(self.this(), &mut info) };
+        // SAFETY: a structure with the question filled in.
+        let result = unsafe { self.call(self.vtbl().get_channel_info as _, [&raw mut info as usize, 0, 0, 0]) };
         self.check(result, "describe a channel")?;
         Ok(info)
     }
 
-    fn create_buffers(&self, buffers: &mut [BufferInfo], frames: usize) -> i32 {
-        let (count, frames) = (buffers.len() as i32, frames as i32);
-        // SAFETY: `count` entries, and callbacks that live for ever.
-        unsafe { (self.vtbl().create_buffers)(self.this(), buffers.as_mut_ptr(), count, frames, &CALLBACKS) }
+    fn create_buffers(&mut self, buffers: &mut [BufferInfo], frames: usize) -> i32 {
+        self.connected = true;
+        let callbacks = std::ptr::from_ref(self.claim.callbacks()) as usize;
+        let arguments = [buffers.as_mut_ptr() as usize, buffers.len(), frames, callbacks];
+        // SAFETY: the entries and their count, and callbacks that live for ever.
+        unsafe { self.call(self.vtbl().create_buffers as _, arguments) }
     }
 
-    fn dispose_buffers(&mut self) {
-        self.end(self.vtbl().dispose_buffers);
+    fn dispose_buffers(&self) {
+        // SAFETY: no arguments.
+        unsafe { self.call(self.vtbl().dispose_buffers as _, [0; 4]) };
     }
 
-    /// One of the calls that end things. A driver whose device is gone may crash in them.
-    fn end(&mut self, call: unsafe extern "system" fn(*mut IAsio) -> i32) {
-        if self.abandoned {
-            return;
+    fn output_ready(&self) -> bool {
+        // SAFETY: no arguments.
+        unsafe { self.call(self.vtbl().output_ready as _, [0; 4]) == abi::OK }
+    }
+
+    fn abandon(&self) {
+        if !self.abandoned.replace(true) {
+            // One initialisation that is never undone: COM must not unload the driver's DLL under it.
+            std::mem::forget(Com::new());
         }
-        // SAFETY: only the type of the pointer differs, and it points to a live driver.
-        let result = unsafe {
-            let call = std::mem::transmute::<unsafe extern "system" fn(*mut IAsio) -> i32, guard::Call>(call);
-            guard::call(call, self.this().cast())
-        };
-        if result.is_err() {
-            self.abandon();
-        }
-    }
-
-    fn abandon(&mut self) {
-        self.abandoned = true;
-        // One initialisation that is never undone: COM must not unload the driver's DLL under it.
-        std::mem::forget(Com::new());
     }
 }
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        // SAFETY: a count as `u32` or as `i32` is returned in the same way.
-        let release = unsafe {
-            std::mem::transmute::<
-                unsafe extern "system" fn(*mut IAsio) -> u32,
-                unsafe extern "system" fn(*mut IAsio) -> i32,
-            >(self.vtbl().release)
-        };
         // The one reference that `load` got.
-        self.end(release);
+        // SAFETY: no arguments; the count that is returned is not used.
+        unsafe { self.call(self.vtbl().release as _, [0; 4]) };
+        if self.abandoned.get() {
+            // Its threads may still run, and COM unloads its DLL together with the last apartment.
+            keep_loaded(self.code);
+        }
+        self.claim.keep = self.connected && self.abandoned.get();
     }
+}
+
+/// Keeps the DLL that holds `code` in memory until the program ends.
+fn keep_loaded(code: *const c_void) {
+    let mut module = null_mut();
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN;
+    // Nothing better can be done if it fails.
+    // SAFETY: with this flag the address is only looked up, and `module` is a place for the answer.
+    unsafe { GetModuleHandleExW(flags, code.cast(), &mut module) };
 }
 
 pub struct Host {
@@ -595,16 +682,11 @@ impl Host {
                 }
             }
         }
-        // SAFETY: a live driver.
-        let output_ready = unsafe { (self.driver.vtbl().output_ready)(self.driver.this()) } == abi::OK;
-        let state = State {
-            writer,
-            block: vec![0; frames * inputs.len()],
-            positions: Positions::new(MAX_GAP_SECONDS * u64::from(self.info.sample_rate)),
-        };
+        let state =
+            State { writer, block: vec![0; frames * inputs.len()], positions: Positions::new(self.info.sample_rate) };
         Ok(Box::new(Stream {
             driver: self.driver.object,
-            output_ready,
+            output_ready: self.driver.output_ready(),
             frames,
             inputs,
             rate: f64::from(self.info.sample_rate),
@@ -622,7 +704,10 @@ impl Source for Host {
     }
 
     fn start(&mut self, writer: CaptureWriter) -> anyhow::Result<()> {
-        ensure!(self.stream.is_none() && !self.driver.abandoned, "the driver must be opened again before a start");
+        ensure!(
+            self.stream.is_none() && !self.driver.abandoned.get(),
+            "the driver must be opened again before a start"
+        );
         ensure!(
             writer.channels() == self.formats.len(),
             "the ring has {} channels, the driver has {}",
@@ -631,11 +716,10 @@ impl Source for Host {
         );
         let frames = self.driver.buffer_frames()?;
         ensure!(frames == self.info.buffer_frames as usize, "the buffer size of the driver changed; open it again");
-        for flag in [&REOPEN, &RESYNC, &OVERLOAD, &BROKEN, &LEAPT] {
-            flag.store(false, SeqCst);
-        }
-        REPORTED_RATE.store(NO_RATE, SeqCst);
+        let line = self.driver.claim.line();
+        line.clear();
 
+        let with_outputs = WITH_OUTPUTS.load(SeqCst);
         let buffers = self.create_buffers(frames)?;
         let stream = match self.new_stream(&buffers, frames, writer) {
             Ok(stream) => NonNull::from(Box::leak(stream)),
@@ -645,13 +729,14 @@ impl Source for Host {
             }
         };
         // Before the start: the driver may call back from inside it.
-        ACTIVE.store(stream.as_ptr(), SeqCst);
+        line.active.store(stream.as_ptr(), SeqCst);
         self.stream = Some(stream);
-        // SAFETY: a live driver with buffers.
-        let result = unsafe { (self.driver.vtbl().start)(self.driver.this()) };
+        // SAFETY: no arguments.
+        let result = unsafe { self.driver.call(self.driver.vtbl().start as _, [0; 4]) };
         if let Err(error) = self.driver.check(result, "start") {
             self.stop();
-            WITH_OUTPUTS.fetch_xor(true, SeqCst);
+            // The other way next time. Not a second switch: `stop` may have made one.
+            WITH_OUTPUTS.store(!with_outputs, SeqCst);
             return Err(error);
         }
         Ok(())
@@ -663,23 +748,24 @@ impl Source for Host {
         let Some(stream) = self.stream else { return SourceEvents::default() };
         // SAFETY: freed only by `stop`, on this thread.
         let young = unsafe { stream.as_ref() }.created.elapsed() < SETTLING;
-        let reset = REOPEN.swap(false, SeqCst);
+        let line = self.driver.claim.line();
+        let reset = line.reopen.swap(false, SeqCst);
         let reset_ignored = reset && young && !self.settings_changed();
-        let rate = REPORTED_RATE.swap(NO_RATE, SeqCst);
+        let rate = line.rate.swap(NO_RATE, SeqCst);
         // A rate of 0 means that the clock is gone.
         let rate_changed = rate != NO_RATE && f64::from_bits(rate).round() != f64::from(self.info.sample_rate);
         SourceEvents {
-            reopen: (reset && !reset_ignored) || rate_changed || BROKEN.swap(false, SeqCst),
-            overload: OVERLOAD.swap(false, SeqCst),
-            resync: RESYNC.swap(false, SeqCst),
+            reopen: (reset && !reset_ignored) || rate_changed || line.broken.swap(false, SeqCst),
+            overload: line.overload.swap(false, SeqCst),
+            resync: line.resync.swap(false, SeqCst),
             reset_ignored,
-            count_leapt: LEAPT.swap(false, SeqCst),
+            count_leapt: line.leapt.swap(false, SeqCst),
         }
     }
 
     fn open_control_panel(&mut self) -> anyhow::Result<()> {
-        // SAFETY: a live driver.
-        match unsafe { (self.driver.vtbl().control_panel)(self.driver.this()) } {
+        // SAFETY: no arguments.
+        match unsafe { self.driver.call(self.driver.vtbl().control_panel as _, [0; 4]) } {
             abi::OK => Ok(()),
             abi::NOT_PRESENT => bail!("this driver has no control panel"),
             result => self.driver.check(result, "open its control panel"),
@@ -688,8 +774,10 @@ impl Source for Host {
 
     fn stop(&mut self) {
         let Some(stream) = self.stream.take() else { return };
-        self.driver.end(self.driver.vtbl().stop);
-        ACTIVE.store(null_mut(), SeqCst);
+        // SAFETY: no arguments.
+        unsafe { self.driver.call(self.driver.vtbl().stop as _, [0; 4]) };
+        let line = self.driver.claim.line();
+        line.active.store(null_mut(), SeqCst);
         {
             // SAFETY: freed below at the earliest.
             let stream = unsafe { stream.as_ref() };
@@ -698,7 +786,7 @@ impl Source for Host {
             }
         }
         let mut waited = 0;
-        while INSIDE.load(SeqCst) != 0 {
+        while line.inside.load(SeqCst) != 0 {
             if waited == 2000 {
                 // A callback hangs inside the driver. Freeing what it can reach would crash the program, so the
                 // stream and the driver are left behind.
@@ -725,91 +813,11 @@ impl Drop for Host {
 mod tests {
     use super::*;
 
-    fn gaps(positions: &[Option<u64>]) -> Vec<u64> {
-        let mut tracker = Positions::new(10_000);
-        let lost = |before| if let Before::Lost(frames) = before { frames } else { 0 };
-        positions.iter().map(|&p| lost(tracker.before(p, 100, 0))).collect()
-    }
-
-    /// A tracker that has seen 200 exact blocks of 100 frames, in time.
-    fn proven() -> Positions {
-        let mut tracker = Positions::new(10_000);
-        for n in 0..200 {
-            assert_eq!(tracker.before(Some(n * 100), 100, n * 100), Before::Nothing);
-        }
-        tracker
-    }
-
-    #[test]
-    fn many_losses_in_a_row_are_believed_while_they_agree_with_the_clock() {
-        let mut tracker = proven();
-        for n in 0..50 {
-            // Every second buffer is lost.
-            let position = 20_100 + n * 200;
-            assert_eq!(tracker.before(Some(position), 100, position + 30), Before::Lost(100), "{n}");
-        }
-        assert_eq!(tracker.before(Some(30_000), 100, 30_000), Before::Nothing);
-    }
-
-    #[test]
-    fn a_good_count_that_goes_wrong_is_reported_once_and_adds_no_silence() {
-        // It starts again from zero.
-        let mut tracker = proven();
-        assert_eq!(tracker.before(Some(0), 100, 60_000), Before::Unknown);
-        assert_eq!(tracker.before(Some(100), 100, 60_100), Before::Nothing);
-        // It counts twice as fast from now on.
-        let mut tracker = proven();
-        let after: Vec<Before> =
-            (0..50).map(|n| tracker.before(Some(20_100 + n * 200), 100, 20_000 + n * 100)).collect();
-        assert!(after.iter().filter(|b| matches!(b, Before::Lost(_))).count() <= 3, "{after:?}");
-        assert_eq!(after.iter().filter(|b| **b == Before::Unknown).count(), 1);
-    }
-
-    #[test]
-    fn a_jump_of_the_position_is_the_lost_audio() {
-        let got = gaps(&[Some(700), Some(800), Some(900), Some(1000), Some(1377), Some(1477)]);
-        assert_eq!(got, [0, 0, 0, 0, 277, 0]);
-    }
-
-    #[test]
-    fn the_first_callbacks_are_not_trusted() {
-        assert_eq!(gaps(&[Some(0), Some(0), Some(5000), Some(5100), Some(5300)]), [0, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn a_position_that_restarts_or_leaps_is_followed_without_silence() {
-        let start = [Some(0), Some(100), Some(200), Some(300), Some(400)];
-        assert_eq!(gaps(&[&start[..], &[Some(0), Some(100)]].concat()), [0; 7]);
-        assert_eq!(gaps(&[&start[..], &[Some(1 << 40), Some((1 << 40) + 100)]].concat()), [0; 7]);
-    }
-
-    #[test]
-    fn a_counter_that_is_not_exact_never_puts_silence_into_good_audio() {
-        let double: Vec<_> = (0..50).map(|n| Some(n * 200)).collect();
-        assert_eq!(gaps(&double), [0; 50]);
-        let jitter: Vec<_> = (0..50).map(|n| Some(n * 100 + (n % 3) * 7)).collect();
-        assert_eq!(gaps(&jitter), [0; 50]);
-        // Exact at first, then counting in another way: at most two blocks are taken for losses.
-        let turns: Vec<_> = (0..20).map(|n| Some(n * 100)).chain((0..30).map(|n| Some(2100 + n * 200))).collect();
-        assert!(gaps(&turns).iter().filter(|&&gap| gap > 0).count() <= 2);
-    }
-
-    #[test]
-    fn two_losses_in_a_row_are_both_measured() {
-        let got = gaps(&[Some(0), Some(100), Some(200), Some(300), Some(400), Some(600), Some(900), Some(1000)]);
-        assert_eq!(got, [0, 0, 0, 0, 0, 100, 200, 0]);
-    }
-
-    #[test]
-    fn a_block_without_a_position_is_taken_to_follow_the_last_one() {
-        assert_eq!(gaps(&[Some(0), Some(100), Some(200), None, Some(400), Some(560)]), [0, 0, 0, 0, 0, 60]);
-    }
-
     #[test]
     fn messages_are_answered_as_the_host_supports_them() {
         let ask = |which, value| {
             // SAFETY: the pointers are not used.
-            unsafe { asio_message(which, value, null_mut(), null_mut()) }
+            unsafe { asio_message::<0>(which, value, null_mut(), null_mut()) }
         };
         let supported: Vec<i32> = (0..=16).filter(|&s| ask(selector::SELECTOR_SUPPORTED, s) == 1).collect();
         assert_eq!(supported, [1, 2, 3, 5, 6, 7, 15]);
@@ -817,5 +825,40 @@ mod tests {
         assert_eq!(ask(selector::SUPPORTS_TIME_INFO, 0), 1);
         assert_eq!(ask(selector::BUFFER_SIZE_CHANGE, 256), 0);
         assert_eq!(ask(8, 0), 0, "time code is not wanted");
+    }
+
+    #[test]
+    fn every_driver_has_a_line_of_its_own() {
+        for (number, line) in LINES.iter().enumerate() {
+            line.clear();
+            // Copied out: the structure is packed.
+            let (message, rate) = (CALLBACKS[number].asio_message, CALLBACKS[number].sample_rate_did_change);
+            // SAFETY: the pointers are not used.
+            unsafe {
+                message(selector::RESYNC_REQUEST, 0, null_mut(), null_mut());
+                rate(44_100.0);
+            }
+            assert!(line.resync.swap(false, SeqCst), "{number}");
+            assert_eq!(f64::from_bits(line.rate.swap(NO_RATE, SeqCst)), 44_100.0, "{number}");
+            assert!(LINES.iter().all(|line| !line.resync.load(SeqCst)), "{number}");
+        }
+    }
+
+    #[test]
+    fn a_line_is_given_back_unless_its_driver_was_left_behind() {
+        let first = Claim::take().unwrap();
+        let number = first.number;
+        drop(first);
+        let mut again = Claim::take().unwrap();
+        assert_eq!(again.number, number);
+        again.keep = true;
+        drop(again);
+        let rest: Vec<Claim> = std::iter::from_fn(|| Claim::take().ok()).collect();
+        assert_eq!(rest.len(), LINE_COUNT - 1);
+        assert!(rest.iter().all(|claim| claim.number != number));
+        let message = Claim::take().err().expect("none is left").to_string();
+        assert!(message.contains("start it again"), "{message}");
+        drop(rest);
+        LINES[number].taken.store(false, SeqCst);
     }
 }

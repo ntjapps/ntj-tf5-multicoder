@@ -73,8 +73,9 @@ impl App {
         if let Some(driver) = chosen {
             self.select_driver(driver);
         }
-        let running = matches!(self.status.device, DeviceState::Running(_));
-        if ui.add_enabled(running, Button::new("Driver settings")).clicked() {
+        // Also for a driver that gives no audio: its settings may be the reason.
+        let chosen = self.status.device != DeviceState::Closed;
+        if ui.add_enabled(chosen, Button::new("Driver settings")).clicked() {
             self.recorder.send(Command::OpenControlPanel);
         }
     }

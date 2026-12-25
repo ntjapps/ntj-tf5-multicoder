@@ -2,8 +2,8 @@
 
 use egui::{Align, Button, CentralPanel, Color32, Frame, Id, Layout, Modal, Panel, RichText, Sense, Ui, vec2};
 
-use crate::engine::{DeviceState, Health, Origin, START_FAILED};
-use crate::sink::TrackSpec;
+use crate::engine::{DeviceState, Health, Origin, START_FAILED, Writing};
+use crate::sink::{Format, TrackSpec};
 
 use super::{App, Hidden, Phase, STOP_TIMEOUT, text, theme};
 
@@ -71,6 +71,18 @@ impl App {
                 "The files may still be written. Start another recorder if you can, then restart this program."
                     .to_owned(),
             ),
+            Phase::Recording(_) if self.status.writing == Writing::Losing => (
+                "AUDIO IS BEING LOST",
+                theme::BRIGHT_RED,
+                "The disk does not answer or is too slow. Start another recorder if you can. The mixer is not to blame."
+                    .to_owned(),
+            ),
+            Phase::Recording(_) if self.status.writing == Writing::Stalled => (
+                "THE DISK DOES NOT ANSWER",
+                theme::AMBER,
+                "The audio is kept in memory for a few seconds more. If the disk is a USB disk, check its cable."
+                    .to_owned(),
+            ),
             Phase::Recording(origin) => {
                 let take = self.status.take.as_ref();
                 let tracks = take.map_or(0, |take| take.tracks);
@@ -79,13 +91,18 @@ impl App {
                 ("RECORDING", theme::BRIGHT_RED, format!("{tracks} files in \"{name}\".{by}"))
             }
             Phase::Stopping => {
+                let lost = match &self.status.device {
+                    DeviceState::Lost { reason, .. } if self.stopping.is_none() => format!("{reason}. "),
+                    _ => String::new(),
+                };
                 let since = self.stopping.map(|t| (self.env.now)().saturating_duration_since(t)).unwrap_or_default();
                 let detail = if since > STOP_TIMEOUT {
-                    "Still finishing the files, the disk is slow. Do not switch off the PC."
+                    "Still finishing the files, the disk is slow. Do not switch off the computer."
                 } else {
                     "Finishing the files."
                 };
-                ("STOPPING...", theme::AMBER, detail.to_owned())
+                let word = if self.stopping.is_some() { "STOPPING..." } else { "NOT RECORDING" };
+                (word, theme::AMBER, format!("{lost}{detail}"))
             }
             Phase::Waiting(_) if self.status.health == Health::Silent => (
                 "NOT RECORDING",
@@ -107,7 +124,9 @@ impl App {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
             match phase {
-                Phase::Recording(_) => ui.painter().circle_filled(rect.center(), 14.0, colour),
+                Phase::Recording(_) if self.status.writing == Writing::Fine => {
+                    ui.painter().circle_filled(rect.center(), 14.0, colour)
+                }
                 Phase::Idle if colour == theme::GREEN => {
                     ui.painter().circle_stroke(rect.center(), 12.0, egui::Stroke::new(4.0, colour))
                 }
@@ -126,6 +145,14 @@ impl App {
         if self.uses_test_signal() {
             let message = "TEST SIGNAL: the mixer is NOT recorded. Choose the driver of the mixer under Settings.";
             banner(ui, theme::RED, Color32::WHITE, message, None);
+        }
+        if let (DeviceState::Running(info), Some(real)) = (&self.status.device, self.status.real_rate) {
+            let message = format!(
+                "The mixer runs at about {real} Hz but says {} Hz: check its sample rate. The recordings would have the \
+                 wrong speed.",
+                info.sample_rate
+            );
+            banner(ui, theme::AMBER, Color32::BLACK, &message, None);
         }
         if let Some(ended) = &self.ended {
             let message = format!(
@@ -168,12 +195,18 @@ impl App {
             banner(ui, theme::RED, Color32::WHITE, &message, None);
         }
         if self.on_battery {
-            let message = "The PC runs on its battery. Plug in the charger, or the recording ends when it is empty.";
+            let message =
+                "The computer runs on its battery. Plug in the charger, or the recording ends when it is empty.";
             banner(ui, theme::AMBER, Color32::BLACK, message, None);
         }
         if self.folder_is_in_a_cloud() && !self.busy() {
-            let message = "The folder for the recordings is copied to the internet (OneDrive). Choose another folder on \
-                           this PC, or the upload disturbs the recording and fills your account.";
+            let message = "The folder for the recordings is copied to the internet (OneDrive, iCloud or the like). Choose \
+                           another folder on this computer, or the upload disturbs the recording and fills your account.";
+            banner(ui, theme::AMBER, Color32::BLACK, message, None);
+        }
+        if self.disk.small_files && self.settings.format == Format::Wav {
+            let message = "The disk is formatted as FAT32, which cannot hold a file above 4 GB. After about 8 hours a WAV \
+                           recording goes on in a new folder, with a short gap. Use MP3 or another disk.";
             banner(ui, theme::AMBER, Color32::BLACK, message, None);
         }
         let list = |channels: &[usize]| channels.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
@@ -226,7 +259,7 @@ impl App {
         };
         let spec = TrackSpec { format: self.settings.format, bitrate: self.settings.bitrate, sample_rate: rate };
         let tracks = self.status.take.as_ref().map_or_else(|| self.ticked(), |take| take.tracks);
-        let (disk, disk_colour) = match self.disk {
+        let (disk, disk_colour) = match self.disk.free {
             Some(free) => match text::seconds_left(free, tracks, spec) {
                 Some(left) => {
                     let words = format!("Disk: room for {} ({} free)", text::span(left), text::gigabytes(free));
@@ -278,10 +311,16 @@ impl App {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
-        if self.quitting {
+        if self.quitting && self.silent_since.is_some() {
+            Modal::new(Id::unique("finishing")).show(ctx, |ui| {
+                ui.heading("The recorder does not answer");
+                ui.label("The program closes by itself within about a minute. What was recorded stays on the disk,");
+                ui.label("except for the last seconds.");
+            });
+        } else if self.quitting {
             Modal::new(Id::unique("finishing")).show(ctx, |ui| {
                 ui.heading("Finishing the files...");
-                ui.label("The program closes by itself. Do not switch off the PC.");
+                ui.label("The program closes by itself. Do not switch off the computer.");
             });
         } else if self.ask_close {
             let modal = Modal::new(Id::unique("close")).show(ctx, |ui| {
@@ -312,7 +351,9 @@ impl App {
                 ui.label(format!("Version {} ({})", env!("CARGO_PKG_VERSION"), env!("MULTICODER_COMMIT")));
                 ui.label("Records every input of the mixer to one file per channel. Licence: Apache-2.0.");
                 ui.label("This program uses LAME (https://lame.sourceforge.io), covered by the LGPL.");
-                ui.label("ASIO is a registered trademark of Steinberg Media Technologies GmbH.");
+                if cfg!(windows) {
+                    ui.label("ASIO is a registered trademark of Steinberg Media Technologies GmbH.");
+                }
                 ui.label("Independent project, not affiliated with Yamaha or Steinberg.");
                 if ui.button("Close").clicked() {
                     self.about = false;

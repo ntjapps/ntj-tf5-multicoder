@@ -3,16 +3,20 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::accesskit::Toggled;
 use egui::{ViewportCommand, ViewportEvent, ViewportId, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
-use multicoder::engine::{Command, DeviceState, Health, Meters, Origin, START_FAILED, Status, TakeStatus, TakeSummary};
+use multicoder::disk::Disk;
+use multicoder::engine::{
+    Command, DeviceState, Health, Meters, Origin, START_FAILED, Status, TakeStatus, TakeSummary, Writing,
+};
 use multicoder::obs::{ObsEvent, ObsState};
 use multicoder::settings::Settings;
+use multicoder::sink::Format;
 use multicoder::source::{StreamInfo, TEST_SIGNAL};
 use multicoder::ui::{Action, App, Env, ObsHandle, Recorder};
 
@@ -25,8 +29,9 @@ struct World {
     meters: Arc<Meters>,
     sent: Vec<Command>,
     saved: Vec<Settings>,
-    drivers: Vec<String>,
+    drivers: Arc<Mutex<Vec<String>>>,
     on_battery: bool,
+    disk: Arc<Mutex<Disk>>,
     obs_events: Vec<ObsEvent>,
     /// Host of every link that was started.
     obs_starts: Vec<String>,
@@ -78,18 +83,21 @@ fn world(inputs: usize) -> Shared {
         meters: Meters::new(inputs),
         sent: Vec::new(),
         saved: Vec::new(),
-        drivers: vec![YAMAHA.to_owned(), DANTE.to_owned()],
+        drivers: Arc::new(Mutex::new(vec![YAMAHA.to_owned(), DANTE.to_owned()])),
         on_battery: false,
+        disk: Arc::new(Mutex::new(Disk { free: Some(100 << 30), ..Disk::default() })),
         obs_events: Vec::new(),
         obs_starts: Vec::new(),
     }))
 }
 
 fn app(world: &Shared, settings: Settings, default_folder: Option<PathBuf>) -> App {
-    let [drivers, power, saved, obs, clock] = std::array::from_fn(|_| world.clone());
+    let disk = world.borrow().disk.clone();
+    let drivers = world.borrow().drivers.clone();
+    let [power, saved, obs, clock] = std::array::from_fn(|_| world.clone());
     let env = Env {
-        list_drivers: Box::new(move || drivers.borrow().drivers.clone()),
-        disk_free: Arc::new(|_: &std::path::Path| Some(100 << 30)),
+        list_drivers: Arc::new(move || drivers.lock().unwrap().clone()),
+        disk: Arc::new(move |_: &std::path::Path| *disk.lock().unwrap()),
         on_battery: Box::new(move || power.borrow().on_battery),
         save: Box::new(move |settings: &Settings| {
             saved.borrow_mut().saved.push(settings.clone());
@@ -179,7 +187,8 @@ impl Window {
         {
             let mut world = self.world.borrow_mut();
             let status = world.status.take.take().expect("a take");
-            world.status.last_take = Some(TakeSummary { status, reason: reason.to_owned(), expected });
+            world.status.last_take =
+                Some(TakeSummary { status, reason: reason.to_owned(), expected, end_missing: false });
         }
         self.run();
     }
@@ -236,9 +245,83 @@ fn a_mixer_driver_is_opened_at_the_start_but_no_other_one() {
     assert_eq!(window.sent(), [Command::Open { driver: YAMAHA.to_owned() }]);
 
     let other = world(2);
-    other.borrow_mut().drivers = vec!["Some sound card".to_owned()];
+    set_drivers(&other, &["Some sound card"]);
     let mut window = Window::with(other, Settings::default());
     assert!(window.sent().is_empty());
+}
+
+fn set_drivers(world: &Shared, names: &[&str]) {
+    *world.borrow().drivers.lock().unwrap() = names.iter().map(|name| (*name).to_owned()).collect();
+}
+
+/// Connects other devices, and lets the window look for them on its thread.
+fn plug(window: &mut Window, names: &[&str]) -> Vec<Command> {
+    set_drivers(&window.world, names);
+    for _ in 0..3 {
+        window.pass(4.0);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    window.sent()
+}
+
+const TF: &str = "Yamaha TF";
+
+#[test]
+fn a_mixer_that_is_switched_on_later_is_opened_and_obs_recorded() {
+    let world = world(34);
+    set_drivers(&world, &[TEST_SIGNAL]);
+    world.borrow_mut().status.device = DeviceState::Closed;
+    let mut window = Window::with(world, with_obs());
+    window.obs(ObsEvent::RecordingStarted);
+    assert!(plug(&mut window, &["Some sound card", TEST_SIGNAL]).is_empty());
+    assert!(window.has("Switch the mixer on"));
+    assert_eq!(plug(&mut window, &[TF, TEST_SIGNAL]), [Command::Open { driver: TF.to_owned() }], "once");
+    window.world.borrow_mut().status.device = running(34);
+    window.run();
+    assert_eq!(window.starts(), [Origin::Obs]);
+}
+
+#[test]
+fn a_better_device_replaces_only_one_that_the_program_chose_and_never_while_recording() {
+    let open = |name: &str| Command::Open { driver: name.to_owned() };
+    let start = |names: &[&str], settings: Settings| {
+        let world = world(34);
+        set_drivers(&world, names);
+        Window::with(world, settings)
+    };
+    let mut window = start(&[DANTE], Settings::default());
+    assert_eq!(window.sent(), [open(DANTE)]);
+    window.take_begins(Origin::User);
+    assert!(plug(&mut window, &[TF, DANTE]).is_empty(), "a take runs");
+    window.mixer_away(Origin::User, "the cable is out");
+    assert!(plug(&mut window, &[TF, DANTE]).is_empty(), "a take waits");
+    window.world.borrow_mut().status.waiting = None;
+    assert_eq!(plug(&mut window, &[TF, DANTE]), [open(TF)]);
+    // The mixer goes away, or gets another name because of a twin.
+    assert!(plug(&mut window, &[DANTE]).is_empty());
+    assert!(plug(&mut window, &[]).is_empty());
+    assert!(plug(&mut window, &["Yamaha TF (usb-1)", "Yamaha TF (usb-2)"]).is_empty());
+
+    let mut window = start(&[DANTE, TEST_SIGNAL], Settings::default());
+    window.click("Driver of the mixer");
+    window.click(TEST_SIGNAL);
+    window.sent();
+    assert!(plug(&mut window, &[TF, DANTE, TEST_SIGNAL]).is_empty(), "chosen now");
+
+    let mut window = start(&[DANTE], Settings { driver: Some(DANTE.to_owned()), ..Settings::default() });
+    window.sent();
+    assert!(plug(&mut window, &[TF, DANTE]).is_empty(), "chosen earlier");
+}
+
+#[test]
+fn a_mixer_at_another_rate_than_it_says_is_pointed_out_but_does_not_stop_a_recording() {
+    let mut window = Window::new(34);
+    window.world.borrow_mut().status.real_rate = Some(44_100);
+    window.run();
+    assert!(window.has("The mixer runs at about 44100 Hz but says 48000 Hz: check its sample rate."));
+    assert!(window.harness.query_by_label("READY").is_some() && !window.disabled("RECORD"));
+    window.take_begins(Origin::User);
+    assert!(window.has("The mixer runs at about 44100 Hz") && window.has("RECORDING"));
 }
 
 #[test]
@@ -626,7 +709,7 @@ fn channels_that_lose_their_signal_in_the_middle_are_named() {
 #[test]
 fn the_test_signal_is_marked_and_never_remembered() {
     let world = world(34);
-    world.borrow_mut().drivers.push(TEST_SIGNAL.to_owned());
+    set_drivers(&world, &[YAMAHA, DANTE, TEST_SIGNAL]);
     let settings = Settings { driver: Some(TEST_SIGNAL.to_owned()), ..Settings::default() };
     let mut window = Window::with(world, settings);
     assert_eq!(window.sent(), [Command::Open { driver: YAMAHA.to_owned() }], "an old settings file is not followed");
@@ -709,6 +792,128 @@ fn a_dead_or_silent_recorder_is_never_shown_as_ready_or_recording() {
     window.run();
     assert!(window.disabled("RECORD"));
     assert!(window.has("THE RECORDER STOPPED because of an error"));
+}
+
+/// Changes the disk and lets the window ask for it on its thread.
+fn set_disk(window: &mut Window, disk: Disk) {
+    *window.world.borrow().disk.lock().unwrap() = disk;
+    for _ in 0..3 {
+        window.pass(6.0);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_full_or_missing_disk_is_never_ready_and_obs_starts_when_it_is_solved() {
+    let mut window = Window::with(world(34), with_obs());
+    let fine = Disk { free: Some(100 << 30), ..Disk::default() };
+    let full = Disk { free: Some(800_000_000), ..Disk::default() };
+    let missing = Disk { unusable: true, ..Disk::default() };
+    for (disk, why) in [(full, "The disk is full"), (missing, "Is its disk plugged in?")] {
+        set_disk(&mut window, disk);
+        assert!(window.disabled("RECORD") && window.has("NOT READY") && window.has(why), "{disk:?}");
+        window.sent();
+        window.obs(ObsEvent::RecordingStarted);
+        assert!(window.starts().is_empty() && window.has("OBS is recording, but this program is NOT"));
+        set_disk(&mut window, fine);
+        assert_eq!(window.starts(), [Origin::Obs]);
+        window.take_begins(Origin::Obs);
+        window.take_ends(true, "stopped");
+        window.obs(ObsEvent::RecordingStopped);
+    }
+    // Not known is no reason to refuse.
+    set_disk(&mut window, Disk::default());
+    assert!(!window.disabled("RECORD"));
+}
+
+#[test]
+fn a_disk_that_cannot_hold_long_wav_files_is_pointed_out() {
+    let settings = Settings { format: Format::Wav, ..Settings::default() };
+    let mut window = Window::with(world(34), settings);
+    assert!(!window.has("FAT32"));
+    set_disk(&mut window, Disk { free: Some(100 << 30), small_files: true, ..Disk::default() });
+    assert!(window.has("FAT32") && !window.disabled("RECORD"));
+}
+
+#[test]
+fn a_stuck_disk_is_not_called_recording_and_the_mixer_is_not_blamed() {
+    let mut window = Window::new(34);
+    window.take_begins(Origin::User);
+    (0..34).for_each(|input| window.world.borrow().meters.raise(input, 0.1));
+    window.run();
+    for (writing, words) in [(Writing::Stalled, "THE DISK DOES NOT ANSWER"), (Writing::Losing, "AUDIO IS BEING LOST")] {
+        window.world.borrow_mut().status.writing = writing;
+        window.pass(20.0);
+        assert!(window.has(words) && window.harness.query_by_label("RECORDING").is_none(), "{writing:?}");
+        assert!(!window.has("NO SIGNAL ANY MORE") && !window.has("Check the mixer"));
+        assert!(!window.disabled("STOP"));
+    }
+    (0..34).for_each(|input| window.world.borrow().meters.raise(input, 0.1));
+    window.world.borrow_mut().status.writing = Writing::Fine;
+    window.run();
+    assert!(window.harness.query_by_label("RECORDING").is_some());
+}
+
+#[test]
+fn a_take_that_ended_by_itself_is_not_called_recording_while_its_files_are_finished() {
+    let mut window = Window::new(34);
+    window.take_begins(Origin::User);
+    {
+        let status = &mut window.world.borrow_mut().status;
+        status.finishing = true;
+        status.device = DeviceState::Lost { driver: YAMAHA.to_owned(), reason: "the cable is out".to_owned() };
+    }
+    window.run();
+    assert!(window.harness.query_by_label("RECORDING").is_none());
+    assert!(window.has("NOT RECORDING") && window.has("the cable is out. Finishing the files."));
+}
+
+#[test]
+fn obs_ends_a_take_that_waits_for_the_mixer_while_its_files_are_finished() {
+    let mut window = Window::with(world(34), with_obs());
+    window.obs(ObsEvent::RecordingStarted);
+    window.take_begins(Origin::Obs);
+    window.world.borrow_mut().status.finishing = true;
+    window.run();
+    window.sent();
+    window.obs(ObsEvent::RecordingStopped);
+    assert_eq!(window.stops(), [Origin::Obs]);
+    // A new recording of OBS is started when the files are finished.
+    window.obs(ObsEvent::RecordingStarted);
+    window.world.borrow_mut().status.finishing = false;
+    window.take_ends(false, "the cable is out");
+    assert_eq!(window.starts(), [Origin::Obs]);
+}
+
+#[test]
+fn a_start_from_obs_is_not_lost_while_the_take_of_the_user_is_finished() {
+    let mut window = Window::with(world(34), with_obs());
+    window.take_begins(Origin::User);
+    window.world.borrow_mut().status.finishing = true;
+    window.run();
+    window.sent();
+    window.obs(ObsEvent::RecordingStarted);
+    window.obs(ObsEvent::RecordingStopped);
+    assert!(window.sent().is_empty(), "the user started it");
+    window.obs(ObsEvent::RecordingStarted);
+    window.world.borrow_mut().status.finishing = false;
+    window.take_ends(false, "the disk is nearly full");
+    assert_eq!(window.starts(), [Origin::Obs]);
+}
+
+#[test]
+fn a_recorder_that_hangs_does_not_keep_the_program_open() {
+    let mut window = Window::new(34);
+    window.take_begins(Origin::User);
+    window.world.borrow_mut().status.health = Health::Silent;
+    window.run();
+    window.close();
+    window.run();
+    window.click("Stop and close");
+    assert!(window.has("The recorder does not answer"));
+    assert!(!window.commands().contains(&ViewportCommand::Close));
+    window.world.borrow_mut().now += Duration::from_secs(61);
+    assert!(window.commands().contains(&ViewportCommand::Close));
 }
 
 #[test]

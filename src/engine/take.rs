@@ -18,7 +18,8 @@ use crate::names::safe_file_name;
 use crate::sink::{Format, TrackSink, TrackSpec, create_file};
 use crate::source::StreamInfo;
 
-/// Events listed in `take.txt`; a driver that fails all the time must not make it grow for hours.
+/// Events listed in `take.txt`; a driver that fails all the time must not make it grow for hours. Lost audio has as many
+/// lines of its own, which other events cannot use up. Failed files are always listed: each fails once.
 const MAX_EVENTS: u32 = 2000;
 /// The most that chunks waiting for the encoders may take up, in bytes: 40 s of a TF5.
 const QUEUE_MEMORY: usize = 256 << 20;
@@ -35,6 +36,8 @@ pub(super) enum Work {
 pub(super) struct TakeShared {
     pub frames: AtomicU64,
     lost: AtomicU64,
+    /// Lost after the last block, where no silence stands for it.
+    missing: AtomicU64,
     gaps: AtomicU32,
     failed: Mutex<Vec<(String, String)>>,
     warning: Mutex<Option<String>>,
@@ -42,29 +45,40 @@ pub(super) struct TakeShared {
     sample_rate: u32,
 }
 
+/// `take.txt`. It is written on a thread of its own: the pump and the control thread must not wait for a stuck disk.
 struct Log {
-    file: Option<File>,
+    lines: Option<Sender<String>>,
     events: u32,
+    losses: u32,
 }
 
 impl Log {
-    fn line(&mut self, text: &str) {
-        if let Some(file) = &mut self.file {
-            // The recording matters more than its description: an error here is not acted on.
-            let _ = writeln!(file, "{text}");
+    fn line(&self, text: String) {
+        if let Some(lines) = &self.lines {
+            // Fails only when the thread is gone; the recording matters more than its description.
+            let _ = lines.send(text);
         }
     }
 }
 
+fn write_log(mut file: File, lines: &Receiver<String>) {
+    // An error here is not acted on either.
+    for line in lines {
+        let _ = writeln!(file, "{line}");
+    }
+    let _ = file.sync_all();
+}
+
 impl TakeShared {
-    fn new(log: Option<File>, sample_rate: u32) -> Self {
+    fn new(log: Option<Sender<String>>, sample_rate: u32) -> Self {
         Self {
             frames: AtomicU64::new(0),
             lost: AtomicU64::new(0),
+            missing: AtomicU64::new(0),
             gaps: AtomicU32::new(0),
             failed: Mutex::new(Vec::new()),
             warning: Mutex::new(None),
-            log: Mutex::new(Log { file: log, events: 0 }),
+            log: Mutex::new(Log { lines: log, events: 0, losses: 0 }),
             sample_rate,
         }
     }
@@ -75,14 +89,21 @@ impl TakeShared {
 
     /// Adds an event at the present position of the take to `take.txt`.
     pub fn note(&self, event: &str) {
-        let at = clock(self.duration(self.frames.load(Ordering::Relaxed)));
         let mut log = lock(&self.log);
         log.events = log.events.saturating_add(1);
-        if log.events <= MAX_EVENTS {
-            log.line(&format!("[{at}] {event}"));
-        } else if log.events == MAX_EVENTS + 1 {
-            log.line("further events are not listed");
+        self.list(&log, log.events, event, "further events are not listed");
+    }
+
+    fn list(&self, log: &Log, count: u32, event: &str, full: &str) {
+        if count <= MAX_EVENTS {
+            log.line(self.at_present(event));
+        } else if count == MAX_EVENTS + 1 {
+            log.line(full.to_owned());
         }
+    }
+
+    fn at_present(&self, event: &str) -> String {
+        format!("[{}] {event}", clock(self.duration(self.frames.load(Ordering::Relaxed))))
     }
 
     pub fn warn(&self, warning: String) {
@@ -96,14 +117,37 @@ impl TakeShared {
     /// Records that `written` frames of silence stand for `reported` lost frames.
     pub fn gap(&self, reported: u64, written: u64) {
         let ms = self.duration(reported).as_millis();
-        self.note(&format!("lost {reported} frames ({ms} ms), {written} frames of silence written"));
+        {
+            let mut log = lock(&self.log);
+            log.losses = log.losses.saturating_add(1);
+            let event = format!("lost {reported} frames ({ms} ms), {written} frames of silence written");
+            self.list(&log, log.losses, &event, "further losses are not listed");
+        }
         self.lost.fetch_add(written, Ordering::Relaxed);
         self.gaps.fetch_add(1, Ordering::Relaxed);
         self.frames.fetch_add(written, Ordering::Relaxed);
     }
 
+    /// Records that the last `frames` before the end of the take were lost.
+    pub fn cut_off(&self, frames: u64) {
+        let ms = self.duration(frames).as_millis();
+        lock(&self.log).line(format!("the end is missing: {frames} frames ({ms} ms) were lost"));
+        self.missing.store(frames, Ordering::Relaxed);
+        self.gaps.fetch_add(1, Ordering::Relaxed);
+        if let Some(what) = self.missing_end() {
+            self.warn(format!("The end of the recording is missing: {what}."));
+        }
+    }
+
+    /// What was lost at the end of the take, in words.
+    pub fn missing_end(&self) -> Option<String> {
+        let missing = self.missing.load(Ordering::Relaxed);
+        // One block is less than 0.1 s, and "0.0 s" would read as nothing.
+        (missing > 0).then(|| format!("the last {:.1} s were lost", self.duration(missing).as_secs_f64().max(0.1)))
+    }
+
     fn fail(&self, file: &str, reason: &str) {
-        self.note(&format!("{file} failed: {reason}"));
+        lock(&self.log).line(self.at_present(&format!("{file} failed: {reason}")));
         self.warn(format!("{file} is not recorded any more: {reason}"));
         lock(&self.failed).push((file.to_owned(), reason.to_owned()));
     }
@@ -119,6 +163,7 @@ pub(super) struct Take {
     tracks: usize,
     encoders: Vec<JoinHandle<()>>,
     syncer: Option<(Sender<()>, JoinHandle<()>)>,
+    logger: Option<JoinHandle<()>>,
 }
 
 impl Take {
@@ -178,9 +223,14 @@ impl Take {
             return Err(format!("no file could be created{reason}"));
         }
 
-        let log = create_file(&folder.join("take.txt"));
-        let log_error = log.as_ref().err().map(ToString::to_string);
-        let shared = Arc::new(TakeShared::new(log.ok(), info.sample_rate));
+        let (lines, for_log) = mpsc::channel();
+        let logger = create_file(&folder.join("take.txt"))
+            .and_then(|file| thread::Builder::new().name("take.txt".into()).spawn(move || write_log(file, &for_log)));
+        let (logger, log_error) = match logger {
+            Ok(logger) => (Some(logger), None),
+            Err(e) => (None, Some(e)),
+        };
+        let shared = Arc::new(TakeShared::new(logger.is_some().then_some(lines), info.sample_rate));
         if let Some(e) = log_error {
             shared.warn(format!("take.txt could not be created: {e}"));
         }
@@ -189,7 +239,7 @@ impl Take {
                 Format::Mp3 => format!("MP3, {} kbit/s", config.bitrate),
                 Format::Wav => "WAV, 24 bit".to_owned(),
             };
-            lock(&shared.log).line(&format!(
+            lock(&shared.log).line(format!(
                 "ntj-tf5-multicoder {} ({})\nstarted: {}\ndriver: {}\nsample rate: {} Hz\nbuffer: {} frames\n\
                  format: {format}\ntracks:\n{listing}events:",
                 env!("CARGO_PKG_VERSION"),
@@ -237,7 +287,7 @@ impl Take {
                 .ok()
                 .map(|handle| (stop, handle))
         };
-        Ok((Take { config, origin, resumed: false, folder, shared, tracks, encoders, syncer }, senders))
+        Ok((Take { config, origin, resumed: false, folder, shared, tracks, encoders, syncer, logger }, senders))
     }
 
     pub fn status(&self) -> TakeStatus {
@@ -247,7 +297,7 @@ impl Take {
             elapsed: self.shared.duration(self.shared.frames.load(Ordering::Relaxed)),
             tracks: self.tracks,
             failed: lock(&self.shared.failed).clone(),
-            lost_frames: self.shared.lost.load(Ordering::Relaxed),
+            lost_frames: self.shared.lost.load(Ordering::Relaxed) + self.shared.missing.load(Ordering::Relaxed),
             gaps: self.shared.gaps.load(Ordering::Relaxed),
         }
     }
@@ -279,12 +329,20 @@ impl Take {
         }
     }
 
+    fn end_log(&mut self) {
+        // The thread ends with the last sender.
+        lock(&self.shared.log).lines = None;
+        if let Some(logger) = self.logger.take() {
+            // A panic there costs the description only.
+            let _ = logger.join();
+        }
+    }
+
     /// Waits for the files and completes `take.txt`. The pump must have let go of the encoders, or be about to.
     pub fn close(mut self, reason: &str, driver_lost: u64, ring_lost: u64) -> TakeStatus {
         self.join();
         let status = self.status();
-        let mut log = lock(&self.shared.log);
-        log.line(&format!(
+        lock(&self.shared.log).line(format!(
             "ended: {}\nreason: {reason}\nlength: {} ({} frames)\n\
              gaps: {}, {} frames of silence (driver: {driver_lost} frames, full buffer: {ring_lost} frames)\n\
              failed tracks: {}",
@@ -292,13 +350,10 @@ impl Take {
             clock(status.elapsed),
             self.shared.frames.load(Ordering::Relaxed),
             status.gaps,
-            status.lost_frames,
+            self.shared.lost.load(Ordering::Relaxed),
             status.failed.len(),
         ));
-        if let Some(file) = &log.file {
-            let _ = file.sync_all();
-        }
-        drop(log);
+        self.end_log();
         status
     }
 }
@@ -307,6 +362,7 @@ impl Drop for Take {
     /// Also reached while the control thread unwinds: the files are finished before the program goes on.
     fn drop(&mut self) {
         self.join();
+        self.end_log();
     }
 }
 
@@ -431,5 +487,45 @@ fn sync(files: &[(String, File)], every: Duration, stop: &Receiver<()>, shared: 
             shared.note(&format!("{name} could not be flushed to the disk: {e}"));
             shared.warn(format!("{name} could not be flushed to the disk: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_events_do_not_hide_lost_audio_or_failed_files() {
+        let (lines, log) = mpsc::channel();
+        let shared = TakeShared::new(Some(lines), 48_000);
+        for _ in 0..MAX_EVENTS + 100 {
+            shared.note("stumbled");
+        }
+        shared.gap(48_000, 48_000);
+        shared.fail("01.mp3", "disk full");
+        let lines: Vec<String> = log.try_iter().collect();
+        assert_eq!(lines.len(), MAX_EVENTS as usize + 3);
+        assert_eq!(lines[MAX_EVENTS as usize], "further events are not listed");
+        assert_eq!(
+            lines[MAX_EVENTS as usize + 1],
+            "[0:00:00.000] lost 48000 frames (1000 ms), 48000 frames of silence written"
+        );
+        assert!(lines.last().unwrap().contains("01.mp3 failed"));
+        for _ in 0..MAX_EVENTS + 100 {
+            shared.gap(1, 1);
+        }
+        assert_eq!(log.try_iter().last().unwrap(), "further losses are not listed");
+        shared.fail("02.mp3", "disk full");
+        assert!(log.try_iter().last().unwrap().contains("02.mp3 failed"));
+    }
+
+    #[test]
+    fn a_short_loss_at_the_end_is_not_called_nothing() {
+        let shared = TakeShared::new(None, 48_000);
+        assert_eq!(shared.missing_end(), None);
+        shared.cut_off(1024);
+        assert_eq!(shared.missing_end().unwrap(), "the last 0.1 s were lost");
+        shared.cut_off(48_000);
+        assert_eq!(shared.missing_end().unwrap(), "the last 1.0 s were lost");
     }
 }

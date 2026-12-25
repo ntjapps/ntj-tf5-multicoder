@@ -1,6 +1,6 @@
 # ntj-tf5-multicoder
 
-Rust program for Windows that records a Yamaha TF5 mixer through ASIO, one MP3 or WAV per channel. Volunteers use it live, for hours.
+Rust program for Windows, macOS and Linux that records a Yamaha TF5 mixer (ASIO, Core Audio, ALSA), one MP3 or WAV per channel. Volunteers use it live, for hours.
 Read `docs/design.md` before changing anything; keep it and `README.md` (the user's guide) true.
 
 ## Rules
@@ -20,7 +20,8 @@ Read `docs/design.md` before changing anything; keep it and `README.md` (the use
   the owner says so. Tags `vX.Y.Z` on `main` only, equal to the version in `Cargo.toml`, and only when asked.
 - The workflow `build.yml` is manual-only (`workflow_dispatch`); no other trigger. Artifacts and logs are kept for 1 day.
   Jobs run on GitHub-hosted runners: `gh workflow run build.yml --ref <branch> -f scope=check` (lints and tests), `scope=full` (also the
-  zip). On a tag, `scope=full` makes a draft release.
-- The build cannot run the ASIO parts on Linux. `testdriver/` is a fake 34-channel driver with faults on request; add a fault there for
+  packages). On a tag, `scope=full` makes a draft release.
+- The build cannot run the ASIO parts on Linux, nor the Core Audio parts anywhere but on macOS. Each input is tested on its own system:
+  `tests/asio_*.rs`, `tests/coreaudio.rs`, `tests/alsa_input.rs`. `testdriver/` is a fake 34-channel driver with faults on request; add a fault there for
   every new way a driver can misbehave, and test it through `tests/asio_*.rs`.
 - Format with `cargo fmt --all` (settings in `rustfmt.toml`); clippy runs with `-D warnings`.

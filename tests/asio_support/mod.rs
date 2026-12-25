@@ -8,14 +8,20 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use multicoder::source::list_drivers;
 
 pub const DRIVER: &str = "Multicoder Test Driver";
-const VARIABLES: [&str; 15] = [
+const VARIABLES: [&str; 22] = [
     "SAMPLE_TYPE",
     "RATE",
     "CLOCK",
     "GRANULARITY",
     "INPUT_ONLY",
+    "MUTE",
     "TIMEINFO",
+    "POSITION",
     "GAP",
+    "LEAP",
+    "PAUSE",
+    "LATE",
+    "HANG",
     "RESET",
     "RESYNC",
     "OVERLOAD",
@@ -23,6 +29,7 @@ const VARIABLES: [&str; 15] = [
     "STOP",
     "BUFFER",
     "RESET_IN",
+    "SLOW",
     "CRASH",
 ];
 

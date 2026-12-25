@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.ntjapps.tf5-multicoder</string>
+	<key>CFBundleName</key>
+	<string>TF5 Multicoder</string>
+	<key>CFBundleDisplayName</key>
+	<string>TF5 Multicoder</string>
+	<key>CFBundleExecutable</key>
+	<string>ntj-tf5-multicoder</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.music</string>
+	<key>LSMultipleInstancesProhibited</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>The channels of the mixer arrive as an audio input. Without this, only silence is recorded.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>The recordings are saved in the folder that you choose.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>The recordings are saved in the folder that you choose.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>The recordings are saved in the folder that you choose.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>The recordings are saved in the folder that you choose.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>The recordings are saved in the folder that you choose.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>To follow the recording of OBS when it runs on another computer.</string>
+</dict>
+</plist>
