@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use super::pump::{self, Feed, PumpCmd};
 use super::take::Take;
 use super::{
-    Command, DeviceState, Health, Meters, Origin, Parts, START_FAILED, Shared, Status, TakeConfig, TakeSummary, lock,
+    Command, DeviceState, Health, MIN_FREE_TO_START, Meters, Origin, Parts, START_FAILED, Shared, Status, TakeConfig,
+    TakeStatus, TakeSummary, Writing, lock,
 };
 use crate::capture::{CaptureStats, capture_ring};
 use crate::free_space::FreeSpace;
@@ -19,9 +20,13 @@ use crate::source::{MAX_CHANNELS, Source, SourceEvents, StreamInfo};
 
 /// Asked of every driver.
 const SAMPLE_RATE: u32 = 48_000;
-/// No take is started with less free space than this, and one ends below `MIN_FREE_TO_GO_ON`.
-const MIN_FREE_TO_START: u64 = 1_000_000_000;
+/// A take ends below this.
 const MIN_FREE_TO_GO_ON: u64 = 500_000_000;
+/// One note about leaps in this time: some devices leap every second for hours.
+const LEAPS_NOTED_EVERY: Duration = Duration::from_secs(10);
+/// A device whose rate is wrong by more than this, in so many windows of `Timing::rate_window` in a row, is reported.
+const RATE_TOLERANCE: f64 = 0.02;
+const RATE_WINDOWS: i32 = 3;
 /// For a take that goes on after a pause.
 const MIN_FREE_TO_RESUME: u64 = 600_000_000;
 
@@ -37,7 +42,9 @@ struct Session {
     pump: Sender<PumpCmd>,
     pump_thread: JoinHandle<()>,
     stats: Arc<CaptureStats>,
-    fill: Arc<AtomicU32>,
+    /// Frames that the pump has taken out of the ring.
+    popped: Arc<AtomicU64>,
+    ring_frames: u64,
     opened: Instant,
     blocks: u64,
     last_block: Instant,
@@ -46,6 +53,43 @@ struct Session {
     /// The driver asked to be opened again while the engine was busy.
     reopen: bool,
     noted: Instant,
+    pace: Pace,
+}
+
+/// Compares what the device delivers with the clock: one at another rate than it says makes files of the wrong speed.
+struct Pace {
+    /// The first block, then the end of the last window.
+    since: Instant,
+    /// Frames of the stream at `since`, lost ones too.
+    frames: u64,
+    /// Windows in a row that were too fast (above 0) or too slow (below 0).
+    off: i32,
+    /// The real rate, to 100 Hz, while it is not the one that the device reports.
+    real_rate: Option<u32>,
+}
+
+impl Pace {
+    fn watch(&mut self, frames: u64, rate: u32, window: Duration, now: Instant) {
+        let elapsed = now.duration_since(self.since);
+        if elapsed < window {
+            return;
+        }
+        let real = frames.saturating_sub(self.frames) as f64 / elapsed.as_secs_f64();
+        (self.since, self.frames) = (now, frames);
+        let error = real / f64::from(rate) - 1.0;
+        self.off = if error.abs() <= RATE_TOLERANCE {
+            0
+        } else if error > 0.0 {
+            self.off.max(0).saturating_add(1)
+        } else {
+            self.off.min(0).saturating_sub(1)
+        };
+        if self.off == 0 {
+            self.real_rate = None;
+        } else if self.off.abs() >= RATE_WINDOWS {
+            self.real_rate = Some((real / 100.0).round() as u32 * 100);
+        }
+    }
 }
 
 impl Session {
@@ -53,6 +97,13 @@ impl Session {
         let events = self.source.tick();
         self.reopen |= events.reopen;
         events
+    }
+
+    /// Counted here and not by the pump, which stands still when the disk does.
+    fn ring_fill(&self) -> f32 {
+        let popped = self.popped.load(Ordering::Relaxed);
+        let waiting = self.stats.frames.load(Ordering::Relaxed).saturating_sub(popped);
+        (waiting as f32 / self.ring_frames as f32).min(1.0)
     }
 }
 
@@ -74,6 +125,13 @@ struct Control {
     take: Option<Take>,
     /// The take's counts of lost frames when it started: driver, ring.
     lost_before: (u64, u64),
+    /// Length of the take, and when it last grew.
+    grown: (u64, Instant),
+    /// When the ring last overflowed during the take.
+    overflowed: Option<Instant>,
+    writing: Writing,
+    /// From when on `take.txt` gets the next note about a leap.
+    leap_noted: Instant,
     waiting: Option<Waiting>,
     /// The warning that belongs to `waiting`.
     wait_warning: Option<String>,
@@ -90,7 +148,7 @@ struct Control {
     folder: Option<PathBuf>,
     disk_free: Option<u64>,
     disk_at: Instant,
-    disk: FreeSpace,
+    disk: FreeSpace<Option<u64>>,
     awake: Option<KeepAwake>,
 }
 
@@ -105,6 +163,10 @@ pub(super) fn run(parts: Parts, shared: Arc<Shared>, commands: &Receiver<Msg>) {
         session: None,
         take: None,
         lost_before: (0, 0),
+        grown: (0, now),
+        overflowed: None,
+        writing: Writing::Fine,
+        leap_noted: now,
         waiting: None,
         wait_warning: None,
         driver: None,
@@ -223,12 +285,19 @@ impl Control {
         if self.take.is_some() || (self.waiting.is_some() && origin == Origin::Obs) {
             return;
         }
-        if self.session.is_some() {
-            match self.start_take(config, origin, MIN_FREE_TO_START) {
+        if self.session.as_ref().is_some_and(|s| s.blocks > 0) {
+            match self.start_take(config.clone(), origin, MIN_FREE_TO_START) {
                 Ok(()) => {
                     self.waiting = None;
                     self.warning = None;
                     self.resume_pause = self.parts.timing.resume_retry;
+                }
+                // Nobody may be there to press Record again.
+                Err(e) if origin == Origin::Obs => {
+                    self.resume_pause = self.parts.timing.resume_retry;
+                    self.hold_off();
+                    let warning = format!("{START_FAILED}: {e}. Trying again.");
+                    self.wait(Waiting { config, origin, resumed: false }, warning);
                 }
                 Err(e) => self.refuse(&e),
             }
@@ -263,6 +332,13 @@ impl Control {
             return Err("internal error: the audio thread is gone".into());
         }
         self.lost_before = lost_before;
+        self.grown = (0, Instant::now());
+        self.overflowed = None;
+        self.writing = Writing::Fine;
+        self.leap_noted = Instant::now();
+        if let Some(real) = session.pace.real_rate {
+            take.shared.note(&off_rate(real, session.info.sample_rate));
+        }
         self.take = Some(take);
         Ok(())
     }
@@ -270,13 +346,28 @@ impl Control {
     /// Ends the take and returns when its files are on the disk.
     fn end_take(&mut self, reason: &str, expected: bool) {
         let Some(take) = self.take.take() else { return };
+        // Counted now: what is lost while the files are finished is not part of the take.
+        let (mut driver_lost, mut ring_lost) = (0, 0);
         if let Some(session) = &self.session {
             let until = session.stats.frames.load(Ordering::Relaxed);
+            let driver = session.stats.driver_gap_frames.load(Ordering::Relaxed);
+            let ring = session.stats.overflow_frames.load(Ordering::Relaxed);
+            driver_lost = driver.saturating_sub(self.lost_before.0);
+            ring_lost = ring.saturating_sub(self.lost_before.1);
             // A pump that is gone has dropped its end of the take already.
-            let _ = session.pump.send(PumpCmd::Stop { until });
+            let _ = session.pump.send(PumpCmd::Stop { until, lost: driver + ring });
+        }
+        self.writing = Writing::Fine;
+        {
+            // Said at once: a slow disk may need long for what still waits in memory.
+            let mut status = lock(&self.shared.status);
+            status.finishing = true;
+            status.writing = Writing::Fine;
+            status.device.clone_from(&self.device);
         }
         let since = Instant::now();
         let mut slow = false;
+        let before = self.warning.clone();
         while !take.finished() {
             thread::sleep(Duration::from_millis(5));
             self.shared.beat();
@@ -289,23 +380,21 @@ impl Control {
                 lock(&self.shared.status).warning.clone_from(&self.warning);
             }
         }
-        let (driver_lost, ring_lost) = self.session.as_ref().map_or((0, 0), |s| {
-            (
-                s.stats.driver_gap_frames.load(Ordering::Relaxed).saturating_sub(self.lost_before.0),
-                s.stats.overflow_frames.load(Ordering::Relaxed).saturating_sub(self.lost_before.1),
-            )
-        });
         if slow {
-            self.warning = None;
+            self.warning = before;
         }
         if let Some(warning) = take.shared.take_warning() {
             self.warning = Some(warning);
         }
+        // The warning may be replaced soon; this stays.
+        let missing = take.shared.missing_end();
+        let end_missing = missing.is_some();
+        let ended = missing.map_or_else(|| reason.to_owned(), |end| format!("{reason}; {end}"));
         let status = take.close(reason, driver_lost, ring_lost);
         if !expected {
             self.warning = Some(format!("The recording stopped: {reason}"));
         }
-        self.last_take = Some(TakeSummary { status, reason: reason.to_owned(), expected });
+        self.last_take = Some(TakeSummary { status, reason: ended, expected, end_missing });
     }
 
     fn open_device(&mut self) {
@@ -316,13 +405,8 @@ impl Control {
             self.publish();
         }
         match self.try_open(&driver) {
-            Ok(session) => {
-                self.device = DeviceState::Running(session.info.clone());
-                self.session = Some(session);
-                if self.waiting.is_none() {
-                    self.forget_wait_warning();
-                }
-            }
+            // It is called running when it delivers audio: some drivers start without complaint and stay dead.
+            Ok(session) => self.session = Some(session),
             Err(e) => {
                 self.device = DeviceState::Lost { driver, reason: format!("{e:#}") };
                 self.back_off();
@@ -352,9 +436,9 @@ impl Control {
             meters.clone()
         };
         let stats = reader.stats().clone();
-        let fill = Arc::new(AtomicU32::new(0));
+        let popped = Arc::new(AtomicU64::new(0));
         let (pump, commands) = mpsc::channel();
-        let (for_pump, rate) = (fill.clone(), info.sample_rate);
+        let (for_pump, rate) = (popped.clone(), info.sample_rate);
         let pump_thread = thread::Builder::new()
             .name("pump".into())
             .spawn(move || pump::run(reader, &commands, &meters, &for_pump, rate))?;
@@ -366,7 +450,8 @@ impl Control {
             pump,
             pump_thread,
             stats,
-            fill,
+            popped,
+            ring_frames: capacity.max(1) as u64,
             opened: now,
             blocks: 0,
             last_block: now,
@@ -374,6 +459,7 @@ impl Control {
             driver_gap_frames: 0,
             reopen: false,
             noted: now,
+            pace: Pace { since: now, frames: 0, off: 0, real_rate: None },
         })
     }
 
@@ -401,12 +487,12 @@ impl Control {
             self.resume_at = Instant::now();
             take.shared.note(reason);
         }
+        self.device = DeviceState::Lost { driver: driver.clone(), reason: reason.to_owned() };
         self.end_take(reason, false);
         let next = if self.waiting.is_some() { " The recording goes on in a new folder when it is back." } else { "" };
         let warning = format!("{driver}: {reason}.{next}");
         self.wait_warning = Some(warning.clone());
         self.warning = Some(warning);
-        self.device = DeviceState::Lost { driver, reason: reason.to_owned() };
         // Said before the driver is closed, which may take for ever when its device is gone.
         self.publish();
         self.close_session();
@@ -421,7 +507,7 @@ impl Control {
             self.open_device();
         }
         self.resume(now);
-        self.watch_take();
+        self.watch_take(now);
         self.watch_disk(now);
         if self.take.is_some() || self.waiting.is_some() {
             self.awake.get_or_insert_with(KeepAwake::new);
@@ -434,27 +520,46 @@ impl Control {
     fn watch_device(&mut self, now: Instant) {
         let Some(session) = &mut self.session else { return };
         let events = session.tick();
+        if events.count_leapt
+            && let Some(take) = &self.take
+        {
+            self.warning = Some("The driver stumbled. A short piece of audio may be missing.".into());
+            if now >= self.leap_noted {
+                self.leap_noted = now + LEAPS_NOTED_EVERY;
+                take.shared.note(
+                    "the driver's count of samples leapt or fell behind the clock: audio may be missing here or a little before",
+                );
+            }
+        }
         let said = [
-            (events.count_leapt, "the driver's count of samples leapt: audio may be missing here"),
             (events.reset_ignored, "the driver asked for a restart although nothing had changed; it was left running"),
             (events.overload, "the driver reported an overload"),
             (events.resync, "the driver reported a resynchronisation"),
         ];
         if let Some((_, event)) = said.into_iter().find(|(happened, _)| *happened)
-            && (now >= session.noted || events.count_leapt)
+            && now >= session.noted
         {
             session.noted = now + Duration::from_secs(1);
             if let Some(take) = &self.take {
                 take.shared.note(event);
-                if events.count_leapt {
-                    self.warning = Some("The driver stumbled. A short piece of audio may be missing.".into());
-                }
             }
         }
         let blocks = session.stats.blocks.load(Ordering::Relaxed);
         if blocks != session.blocks {
+            if session.blocks == 0 {
+                session.pace.since = now;
+            }
             session.blocks = blocks;
             session.last_block = now;
+            if !matches!(self.device, DeviceState::Running(_)) {
+                self.device = DeviceState::Running(session.info.clone());
+                if self.waiting.is_none() {
+                    // As `forget_wait_warning`, while the session is borrowed.
+                    if self.wait_warning.take_if(|w| Some(&*w) == self.warning.as_ref()).is_some() {
+                        self.warning = None;
+                    }
+                }
+            }
             if now.duration_since(session.opened) >= self.parts.timing.healthy {
                 self.pause = self.parts.timing.reconnect_first;
             }
@@ -462,6 +567,7 @@ impl Control {
         let overflow = session.stats.overflow_frames.load(Ordering::Relaxed);
         if overflow != session.overflow_frames && self.take.is_some() {
             self.warning = Some("Audio is being lost: the disk or the processor is too slow.".into());
+            self.overflowed = Some(now);
         }
         let driver_gap = session.stats.driver_gap_frames.load(Ordering::Relaxed);
         if driver_gap != session.driver_gap_frames && self.take.is_some() {
@@ -469,15 +575,26 @@ impl Control {
         }
         session.overflow_frames = overflow;
         session.driver_gap_frames = driver_gap;
+        let (rate, before) = (session.info.sample_rate, session.pace.real_rate);
+        let frames = session.stats.frames.load(Ordering::Relaxed) + driver_gap + overflow;
+        session.pace.watch(frames, rate, self.parts.timing.rate_window, now);
+        if before.is_none()
+            && let (Some(real), Some(take)) = (session.pace.real_rate, &self.take)
+        {
+            take.shared.note(&off_rate(real, rate));
+        }
         // A driver that is slow to begin gets more time with every attempt.
         let stall = self.parts.timing.stall;
         let patience = if session.blocks == 0 { stall.max(self.pause * 2) } else { stall };
         let lost = if session.reopen {
-            Some("the driver asked for a restart")
+            Some("the device was removed or has to be opened again")
         } else if session.pump_thread.is_finished() {
             Some("internal error in the audio thread")
         } else if now.duration_since(session.last_block) >= patience {
-            Some("the device stopped delivering audio")
+            Some(match session.blocks {
+                0 => "the device delivers no audio",
+                _ => "the device stopped delivering audio",
+            })
         } else {
             None
         };
@@ -518,8 +635,23 @@ impl Control {
         self.resume_pause = (self.resume_pause * 2).min(self.parts.timing.resume_max);
     }
 
-    fn watch_take(&mut self) {
+    fn watch_take(&mut self, now: Instant) {
         let Some(take) = &self.take else { return };
+        let frames = take.shared.frames.load(Ordering::Relaxed);
+        if frames != self.grown.0 {
+            self.grown = (frames, now);
+        }
+        let stuck = self.parts.timing.stuck;
+        self.writing = if self.overflowed.is_some_and(|at| now.duration_since(at) < stuck) {
+            Writing::Losing
+        } else if now.duration_since(self.grown.1) >= stuck
+            // Without audio the device is to blame, not the disk.
+            && self.session.as_ref().is_some_and(|s| s.last_block > self.grown.1 + stuck / 2)
+        {
+            Writing::Stalled
+        } else {
+            Writing::Fine
+        };
         if let Some(warning) = take.shared.take_warning() {
             self.warning = Some(warning);
         }
@@ -540,9 +672,12 @@ impl Control {
         self.end_take(reason, false);
         if let Some(waiting) = again {
             if worked {
+                // At once: a FAT32 disk ends every file at 4 GB and is well otherwise.
                 self.resume_pause = self.parts.timing.resume_retry;
+                self.resume_at = Instant::now();
+            } else {
+                self.hold_off();
             }
-            self.hold_off();
             let warning = format!("The recording stopped: {reason}. It goes on in a new folder when the disk works.");
             self.wait(waiting, warning);
         }
@@ -567,19 +702,42 @@ impl Control {
         }
     }
 
+    /// The take as the window shows it. While the disk is stuck the take itself does not know yet what is lost.
+    fn take_status(&self) -> Option<TakeStatus> {
+        let mut status = self.take.as_ref()?.status();
+        if self.writing != Writing::Fine
+            && let Some(session) = &self.session
+        {
+            let driver = session.stats.driver_gap_frames.load(Ordering::Relaxed).saturating_sub(self.lost_before.0);
+            let ring = session.stats.overflow_frames.load(Ordering::Relaxed).saturating_sub(self.lost_before.1);
+            if driver + ring > status.lost_frames {
+                status.lost_frames = driver + ring;
+                status.gaps += 1;
+            }
+        }
+        Some(status)
+    }
+
     fn publish(&self) {
         self.shared.beat();
         let status = Status {
             health: Health::Working,
             device: self.device.clone(),
-            take: self.take.as_ref().map(Take::status),
+            take: self.take_status(),
+            finishing: false,
+            writing: self.writing,
             waiting: self.waiting.as_ref().map(|w| w.origin),
             refused: self.refused,
             last_take: self.last_take.clone(),
-            ring_fill: self.session.as_ref().map_or(0.0, |s| f32::from_bits(s.fill.load(Ordering::Relaxed))),
+            real_rate: self.session.as_ref().and_then(|s| s.pace.real_rate),
+            ring_fill: self.session.as_ref().map_or(0.0, Session::ring_fill),
             disk_free: self.disk_free,
             warning: self.warning.clone(),
         };
         *lock(&self.shared.status) = status;
     }
+}
+
+fn off_rate(real: u32, reported: u32) -> String {
+    format!("the device runs at about {real} Hz but says {reported} Hz: the files may have the wrong speed")
 }

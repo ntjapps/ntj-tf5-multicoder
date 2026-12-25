@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TF5 Multicoder
+Comment=Record every channel of the mixer to its own file
+Exec=ntj-tf5-multicoder
+Icon=ntj-tf5-multicoder
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;
+Keywords=Yamaha;TF5;multitrack;recording;
+StartupNotify=true
+StartupWMClass=ntj-tf5-multicoder
+X-GNOME-SingleWindow=true

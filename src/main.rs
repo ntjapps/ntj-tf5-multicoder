@@ -14,7 +14,7 @@ use multicoder::capture::capture_ring;
 use multicoder::engine::{Command, DeviceState, Engine, Health, Origin, START_FAILED, Status, TakeConfig, Track};
 use multicoder::platform;
 use multicoder::sink::{DEFAULT_MP3_BITRATE, Format, MP3_BITRATES};
-use multicoder::source::{self, MAX_CHANNELS};
+use multicoder::source::{self, MAX_CHANNELS, Source};
 
 /// `println!` panics when the output is gone, which happens when the console window closes.
 macro_rules! say {
@@ -29,7 +29,7 @@ const VERSION: &str = concat!(
 );
 
 #[derive(Parser)]
-#[command(name = "ntj-tf5-multicoder-cli", version = VERSION, about = "Records every input of an ASIO device")]
+#[command(name = "ntj-tf5-multicoder-cli", version = VERSION, about = "Records every input of a mixer, one file per channel")]
 struct Cli {
     #[command(subcommand)]
     action: Action,
@@ -136,13 +136,19 @@ fn catch_interrupts() {
     extern "C" fn handler(_signal: c_int) {
         INTERRUPTED.store(true, Ordering::SeqCst);
     }
-    unsafe extern "C" {
-        fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
-    }
-    // SIGHUP, SIGINT, SIGTERM
-    for signum in [1, 2, 15] {
-        // SAFETY: the handler only stores to an atomic.
-        unsafe { signal(signum, handler) };
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+        // SAFETY: plain data, for which zeros are valid. The handler only stores to an atomic.
+        unsafe {
+            let mut present: libc::sigaction = std::mem::zeroed();
+            // Ignored already: started with `nohup`, and meant to outlive its terminal.
+            if signal == libc::SIGHUP
+                && libc::sigaction(signal, std::ptr::null(), &mut present) == 0
+                && present.sa_sigaction == libc::SIG_IGN
+            {
+                continue;
+            }
+            libc::signal(signal, handler as extern "C" fn(c_int) as libc::sighandler_t);
+        }
     }
 }
 
@@ -190,7 +196,11 @@ fn probe(driver: &str, seconds: u64) -> anyhow::Result<()> {
     say!("drivers: {}", source::list_drivers().join(" | "));
     say!("opening: {driver}");
     let _com = platform::ComApartment::new();
-    let mut device = source::open(driver, 48_000)?;
+    measure(source::open(driver, 48_000)?, Duration::from_secs(seconds))
+}
+
+/// Runs the device and prints what it did. Ends early when the device wants to be opened again, as the engine would do.
+fn measure(mut device: Box<dyn Source>, limit: Duration) -> anyhow::Result<()> {
     let info = device.info().clone();
     say!("driver: {}", info.driver);
     say!("sample rate: {} Hz (asked for 48000)", info.sample_rate);
@@ -207,14 +217,18 @@ fn probe(driver: &str, seconds: u64) -> anyhow::Result<()> {
     let started = Instant::now();
     let mut block = Vec::new();
     let mut peaks = vec![0u32; channels];
-    let (mut gaps, mut reopens, mut overloads, mut resyncs) = (0u64, 0u64, 0u64, 0u64);
+    let (mut gaps, mut overloads, mut resyncs) = (0u64, 0u64, 0u64);
     let (mut ignored, mut leaps) = (0u64, 0u64);
     let (mut smallest, mut largest) = (u32::MAX, 0);
     let mut running = true;
     while running {
-        running = started.elapsed() < Duration::from_secs(seconds) && !interrupted();
+        running = started.elapsed() < limit && !interrupted();
         let events = device.tick();
-        reopens += u64::from(events.reopen);
+        if events.reopen {
+            let after = started.elapsed().as_secs_f64();
+            say!("after {after:.1} s the device went away or asked to be opened again; it was closed");
+            running = false;
+        }
         overloads += u64::from(events.overload);
         resyncs += u64::from(events.resync);
         ignored += u64::from(events.reset_ignored);
@@ -246,9 +260,7 @@ fn probe(driver: &str, seconds: u64) -> anyhow::Result<()> {
     say!("gaps: {gaps}, leaps of the sample count: {leaps}");
     say!("frames lost by the driver: {}", stats.driver_gap_frames.load(Ordering::Relaxed));
     say!("frames lost in our buffer: {}", stats.overflow_frames.load(Ordering::Relaxed));
-    say!(
-        "reset requests: {reopens}, without a reason: {ignored}, overloads: {overloads}, resynchronisations: {resyncs}"
-    );
+    say!("reset requests without a reason: {ignored}, overloads: {overloads}, resynchronisations: {resyncs}");
     say!("peak per input:");
     for (i, (name, peak)) in info.inputs.iter().zip(peaks).enumerate() {
         say!("  {:3}  {name:<32}  {}", i + 1, dbfs(peak));
@@ -323,6 +335,7 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
     let started = Instant::now();
     let mut next_line = started;
     let mut warned = None;
+    let mut real_rate = None;
     let mut folder = None;
     while !interrupted() && seconds.is_none_or(|s| started.elapsed() < Duration::from_secs(s)) {
         let status = engine.status();
@@ -331,6 +344,14 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
                 say!("warning: {warning}");
             }
             warned = status.warning.clone();
+        }
+        if status.real_rate != real_rate {
+            if let Some(real) = status.real_rate {
+                say!(
+                    "warning: the device runs at about {real} Hz, which is not the rate it says; check its sample rate"
+                );
+            }
+            real_rate = status.real_rate;
         }
         if status.take.is_none() && status.waiting.is_none() {
             break;
@@ -366,7 +387,7 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
     for (file, reason) in &last.status.failed {
         say!("failed: {file}: {reason}");
     }
-    let good = last.expected && last.status.failed.is_empty();
+    let good = last.expected && !last.end_missing && last.status.failed.is_empty();
     if !closed {
         say!("warning: the driver does not answer; the files are finished");
         platform::end_process(u32::from(!good));
@@ -376,7 +397,38 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
 
 #[cfg(test)]
 mod tests {
+    use multicoder::capture::CaptureWriter;
+    use multicoder::source::{SourceEvents, StreamInfo};
+
     use super::*;
+
+    /// As a device that was unplugged: it never takes back that it wants to be opened again.
+    struct Gone(StreamInfo);
+
+    impl Source for Gone {
+        fn info(&self) -> &StreamInfo {
+            &self.0
+        }
+        fn start(&mut self, _writer: CaptureWriter) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn tick(&mut self) -> SourceEvents {
+            SourceEvents { reopen: true, ..SourceEvents::default() }
+        }
+        fn open_control_panel(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn probe_ends_when_the_device_is_gone() {
+        let info =
+            StreamInfo { driver: "x".into(), sample_rate: 48_000, buffer_frames: 1024, inputs: vec!["1".into()] };
+        let since = Instant::now();
+        measure(Box::new(Gone(info)), Duration::from_secs(20)).unwrap();
+        assert!(since.elapsed() < Duration::from_secs(10), "{:?}", since.elapsed());
+    }
 
     #[test]
     fn channel_lists_and_ranges_count_from_one() {

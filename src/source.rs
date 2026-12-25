@@ -26,7 +26,8 @@ pub struct SourceEvents {
     pub resync: bool,
     /// The driver asked for a restart right after the start although nothing had changed; it was left running.
     pub reset_ignored: bool,
-    /// The driver's count of samples leapt in a way that does not say how much audio is missing, if any.
+    /// The driver's count of samples leapt, or fell behind the clock, in a way that does not say how much audio is
+    /// missing, if any.
     pub count_leapt: bool,
 }
 
@@ -48,19 +49,50 @@ pub fn list_drivers() -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     #[cfg(windows)]
     names.extend(crate::asio::driver_names());
+    #[cfg(target_os = "macos")]
+    names.extend(crate::coreaudio::driver_names());
+    #[cfg(target_os = "linux")]
+    names.extend(crate::alsa_input::driver_names());
     names.sort_by_key(|n| (preference(n), n.to_lowercase()));
     names.push(TEST_SIGNAL.to_owned());
     names
 }
 
-fn preference(name: &str) -> u8 {
-    if name.starts_with("Yamaha Steinberg USB") {
+/// The mixer first, what is built into a computer (or a camera) last.
+pub(crate) fn preference(name: &str) -> u8 {
+    let name = name.to_lowercase();
+    // On Windows the driver has the name of its maker, elsewhere the device has its own, like "Yamaha TF".
+    let mixer = name.contains("yamaha") && name.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with("tf"));
+    if name.starts_with("yamaha steinberg usb") || mixer {
         0
-    } else if name.starts_with("Dante Virtual Soundcard") {
+    } else if name.starts_with("dante virtual soundcard") {
         1
+    } else if BUILT_IN.iter().any(|word| name.contains(word)) {
+        3
     } else {
         2
     }
+}
+
+/// Words in the names of inputs that belong to a computer, a phone or a camera.
+const BUILT_IN: [&str; 12] = [
+    "microphone",
+    "mikrofon",
+    "built-in",
+    "macbook",
+    "imac",
+    "iphone",
+    "webcam",
+    "camera",
+    "hda ",
+    "hd-audio",
+    "sof-",
+    "acp",
+];
+
+/// A device made for this program's job, which may be opened without being asked for.
+pub fn is_preferred(name: &str) -> bool {
+    preference(name) <= 1
 }
 
 /// Loads the driver and asks for `sample_rate`. Must be called on the thread that will use the source.
@@ -70,6 +102,34 @@ pub fn open(name: &str, sample_rate: u32) -> anyhow::Result<Box<dyn Source>> {
     }
     #[cfg(windows)]
     return crate::asio::open(name, sample_rate);
-    #[cfg(not(windows))]
-    anyhow::bail!("{name}: ASIO drivers exist on Windows only")
+    #[cfg(target_os = "macos")]
+    return crate::coreaudio::open(name, sample_rate);
+    #[cfg(target_os = "linux")]
+    return crate::alsa_input::open(name, sample_rate);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    anyhow::bail!("{name}: this system is not supported")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mixer_is_first_and_the_microphone_of_the_computer_last() {
+        let sorted = [
+            "Yamaha Steinberg USB ASIO",
+            "Yamaha Corporation TF5",
+            "Yamaha TF (usb-0000:00:14.0-2)",
+            "Dante Virtual Soundcard (x64)",
+            "Focusrite Scarlett 2i2 USB",
+            "Loopback",
+            "Yamaha MG-XU",
+            "HD Webcam C525",
+            "HDA Intel PCH: ALC257 Analog",
+            "sof-hda-dsp: DMIC",
+            "MacBook Pro Microphone",
+        ];
+        assert_eq!(sorted.map(preference), [0, 0, 0, 1, 2, 2, 2, 3, 3, 3, 3]);
+        assert_eq!(sorted.map(is_preferred).iter().filter(|preferred| **preferred).count(), 4);
+    }
 }

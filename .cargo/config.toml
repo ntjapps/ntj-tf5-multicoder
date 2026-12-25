@@ -7,3 +7,6 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [env]
 CFLAGS_x86_64_pc_windows_msvc = "-DNDEBUG"
 CFLAGS_x86_64_unknown_linux_gnu = "-DNDEBUG"
+CFLAGS_aarch64_unknown_linux_gnu = "-DNDEBUG"
+CFLAGS_aarch64_apple_darwin = "-DNDEBUG"
+CFLAGS_x86_64_apple_darwin = "-DNDEBUG"

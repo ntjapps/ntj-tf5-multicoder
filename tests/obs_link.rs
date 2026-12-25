@@ -148,6 +148,27 @@ fn a_lost_connection_is_reported_and_made_again() {
 }
 
 #[test]
+fn a_recording_that_began_without_a_link_is_a_new_one() {
+    let server = Server::new();
+    let link = server.link("");
+    let mut peer = server.accept();
+    peer.ready(true);
+    assert_eq!(events(&link, 1), [ObsEvent::Connected { recording: true }]);
+    drop(peer);
+    assert_eq!(events(&link, 1), [ObsEvent::Disconnected]);
+    let mut peer = server.accept();
+    peer.greet(false);
+    peer.status_with_length(true, 200);
+    assert_eq!(events(&link, 2), [ObsEvent::Connected { recording: false }, ObsEvent::RecordingStarted]);
+
+    drop(peer);
+    assert_eq!(events(&link, 1), [ObsEvent::Disconnected]);
+    let mut peer = server.accept();
+    peer.ready(true);
+    assert_eq!(events(&link, 1), [ObsEvent::Connected { recording: true }], "the one from before goes on");
+}
+
+#[test]
 fn a_peer_that_went_silent_is_noticed() {
     let server = Server::new();
     let link = server.link("");

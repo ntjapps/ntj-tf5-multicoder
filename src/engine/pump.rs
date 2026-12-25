@@ -1,7 +1,7 @@
 //! The pump thread: empties the ring all the time, measures the peaks and hands the audio of a take to the encoders.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ pub(super) enum PumpCmd {
     /// End the take after the frame with this number, counted from the start of the stream.
     Stop {
         until: u64,
+        /// Frames lost by then, as `CaptureStats` counts them.
+        lost: u64,
     },
 }
 
@@ -31,13 +33,15 @@ pub(super) fn run(
     mut reader: CaptureReader,
     commands: &Receiver<PumpCmd>,
     meters: &Meters,
-    fill: &AtomicU32,
+    emptied: &AtomicU64,
     sample_rate: u32,
 ) {
     let channels = reader.channels();
     let mut block = Vec::new();
     let mut peaks = vec![0u32; channels];
     let mut popped = 0u64;
+    // Lost frames of the whole stream: those that a block has told of, and all when the take was stopped.
+    let (mut told, mut lost_at_stop) = (0u64, 0u64);
     let mut writer: Option<Writer> = None;
     let mut stop_at = None;
     let mut closing = false;
@@ -48,8 +52,8 @@ pub(super) fn run(
         let header = reader.pop_into(&mut block);
         loop {
             match commands.try_recv() {
-                Ok(PumpCmd::Start(feed)) => writer = Some(Writer::new(feed, channels, sample_rate)),
-                Ok(PumpCmd::Stop { until }) => stop_at = Some(until),
+                Ok(PumpCmd::Start(feed)) => writer = Some(Writer::new(feed, channels, sample_rate, told)),
+                Ok(PumpCmd::Stop { until, lost }) => (stop_at, lost_at_stop) = (Some(until), lost),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     if !closing {
@@ -62,23 +66,29 @@ pub(super) fn run(
         }
         if let Some(header) = header {
             measure(&block, &mut peaks, meters);
+            told += header.gap_before;
             if let Some(writer) = &mut writer
                 && stop_at.is_none_or(|until| popped < until)
             {
                 writer.add(header, &block);
+                writer.told = told;
             }
             popped += u64::from(header.frames);
+            emptied.store(popped, Ordering::Relaxed);
         }
         if stop_at.is_some_and(|until| popped >= until) || (stopping_before && header.is_none()) {
             if let Some(mut writer) = writer.take() {
                 writer.flush();
+                let missing = lost_at_stop.saturating_sub(writer.told);
+                if missing > 0 {
+                    writer.feed.take.cut_off(missing);
+                }
             }
             stop_at = None;
             if closing {
                 return;
             }
         }
-        fill.store(reader.fill().to_bits(), Ordering::Relaxed);
         if header.is_none() {
             if closing && writer.is_none() {
                 return;
@@ -115,12 +125,14 @@ struct Writer {
     full: usize,
     waiting_since: Instant,
     first: bool,
+    /// Lost frames of the stream up to the last block of the take.
+    told: u64,
 }
 
 impl Writer {
-    fn new(feed: Feed, channels: usize, sample_rate: u32) -> Self {
+    fn new(feed: Feed, channels: usize, sample_rate: u32, told: u64) -> Self {
         let full = sample_rate as usize / 10 * channels;
-        Self { feed, sample_rate, chunk: Vec::new(), full, waiting_since: Instant::now(), first: true }
+        Self { feed, sample_rate, chunk: Vec::new(), full, waiting_since: Instant::now(), first: true, told }
     }
 
     fn add(&mut self, header: BlockHeader, samples: &[i32]) {

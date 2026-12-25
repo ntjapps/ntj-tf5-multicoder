@@ -101,13 +101,18 @@ impl Peer {
     }
 
     pub fn status(&mut self, recording: bool) {
+        self.status_with_length(recording, 3_600_000);
+    }
+
+    /// `length` is that of the recording, in milliseconds.
+    pub fn status_with_length(&mut self, recording: bool, length: u64) {
         self.send(
             7,
             json!({
                 "requestType": "GetRecordStatus",
                 "requestId": "record-status",
                 "requestStatus": { "result": true, "code": 100 },
-                "responseData": { "outputActive": recording, "outputPaused": false },
+                "responseData": { "outputActive": recording, "outputPaused": false, "outputDuration": length },
             }),
         );
     }

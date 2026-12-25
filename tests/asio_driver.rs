@@ -128,12 +128,102 @@ fn a_sample_type_that_cannot_be_read_is_refused() {
 #[test]
 fn a_jump_of_the_sample_position_is_measured_exactly() {
     for timeinfo in ["1", "0"] {
-        for frames in [777_u64, 2 * BUFFER as u64] {
+        for frames in [777_u64, 2 * BUFFER as u64, 60_000] {
             let gap = format!("20:{frames}");
             let Some(_one) = fake(&[("GAP", &gap), ("TIMEINFO", timeinfo)]) else { return };
             let take = record(driver().as_mut(), 30);
             assert_eq!(check(&take), [(20, frames)], "time info {timeinfo}");
         }
+    }
+}
+
+const LEAPT: SourceEvents =
+    SourceEvents { reopen: false, overload: false, resync: false, reset_ignored: false, count_leapt: true };
+
+#[test]
+fn a_leap_of_the_position_without_a_loss_adds_no_silence_and_is_reported() {
+    for timeinfo in ["1", "0"] {
+        let Some(_one) = fake(&[("LEAP", "120:1440000"), ("TIMEINFO", timeinfo)]) else { return };
+        let take = record(driver().as_mut(), 130);
+        assert_eq!(check(&take), []);
+        assert_eq!(take.events, LEAPT, "time info {timeinfo}");
+    }
+}
+
+#[test]
+fn a_loss_that_the_position_does_not_show_is_reported() {
+    for position in ["valid", "none"] {
+        let Some(_one) = fake(&[("PAUSE", "120:1000"), ("POSITION", position)]) else { return };
+        // Two seconds after the pause.
+        let take = record(driver().as_mut(), 330);
+        assert_eq!(take.events, LEAPT, "position {position}");
+        assert!(take.blocks.iter().all(|(header, _)| header.gap_before == 0), "how much is missing is not known");
+    }
+}
+
+#[test]
+fn a_device_that_begins_after_the_first_callback_is_no_loss() {
+    let Some(_one) = fake(&[("PAUSE", "1:300")]) else { return };
+    let take = record(driver().as_mut(), 300);
+    assert_eq!(check(&take), []);
+    assert_eq!(take.events, SourceEvents::default());
+}
+
+#[test]
+fn callbacks_that_come_late_and_catch_up_are_no_loss() {
+    let Some(_one) = fake(&[("LATE", "120:200")]) else { return };
+    let take = record(driver().as_mut(), 450);
+    assert_eq!(check(&take), []);
+    assert_eq!(take.events, SourceEvents::default());
+}
+
+#[test]
+fn a_callback_that_hangs_costs_only_its_own_driver() {
+    let Some(_one) = fake(&[("HANG", "5:600000")]) else { return };
+    let mut source = driver();
+    let (writer, reader) = capture_ring(CHANNELS, 480_000, BUFFER);
+    source.start(writer).expect("starts");
+    tick_for(source.as_mut(), Duration::from_millis(500), &mut SourceEvents::default());
+    assert_eq!(reader.stats().blocks.load(Relaxed), 6);
+    // Given up after two seconds.
+    drop(source);
+    asio_support::set(&[]);
+    for round in 0..3 {
+        let mut source = driver();
+        // It checks that the writer is dropped, which it is not when the driver is left behind.
+        assert_eq!(check(&record(source.as_mut(), 8)), [], "round {round}");
+        let closing = Instant::now();
+        drop(source);
+        assert!(closing.elapsed() < Duration::from_secs(1), "round {round}: {:?}", closing.elapsed());
+    }
+}
+
+#[test]
+fn a_driver_that_was_left_behind_does_not_reach_the_next_one() {
+    // It goes on calling back after the crash, and asks for something 0.6 s later.
+    let Some(_one) = fake(&[("CRASH", "running"), ("RESYNC", "60")]) else { return };
+    let mut source = driver();
+    assert_eq!(check(&record(source.as_mut(), 8)), []);
+    drop(source);
+    asio_support::set(&[]);
+    let take = record(driver().as_mut(), 120);
+    assert_eq!(check(&take), []);
+    assert_eq!(take.events, SourceEvents::default());
+    // No driver is open now, so COM is done. The one that was left behind still runs in its DLL, which must stay loaded.
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+#[test]
+fn a_start_that_fails_late_leads_to_a_try_the_other_way() {
+    // One of the two is the way that is tried first.
+    for slow in ["inputs", "outputs"] {
+        let Some(_one) = fake(&[("SLOW", slow)]) else { return };
+        let started = (0..2).any(|_| {
+            let mut source = driver();
+            let (writer, _reader) = capture_ring(CHANNELS, 480_000, BUFFER);
+            source.start(writer).is_ok()
+        });
+        assert!(started, "start fails with {slow}");
     }
 }
 
@@ -167,15 +257,20 @@ fn a_reset_request_counts_at_once_when_the_stream_is_old_enough() {
 }
 
 #[test]
-fn a_driver_that_delivers_nothing_without_outputs_gets_them_at_the_next_start() {
-    let Some(_one) = fake(&[("INPUT_ONLY", "mute")]) else { return };
-    let mut source = driver();
-    let (writer, reader) = capture_ring(CHANNELS, 480_000, BUFFER);
-    source.start(writer).expect("starts");
-    tick_for(source.as_mut(), Duration::from_secs(2), &mut SourceEvents::default());
-    assert_eq!(reader.stats().blocks.load(Relaxed), 0);
-    drop(source);
-    assert_eq!(check(&record(driver().as_mut(), 8)), []);
+fn a_driver_that_delivers_nothing_is_started_the_other_way_next_time() {
+    // One of the two is the way that is tried first: the tests before this one may have changed it.
+    let mut silent = 0;
+    for mute in ["inputs", "outputs"] {
+        let Some(_one) = fake(&[("MUTE", mute)]) else { return };
+        let mut source = driver();
+        let (writer, reader) = capture_ring(CHANNELS, 480_000, BUFFER);
+        source.start(writer).expect("starts");
+        tick_for(source.as_mut(), Duration::from_secs(2), &mut SourceEvents::default());
+        silent += usize::from(reader.stats().blocks.load(Relaxed) == 0);
+        drop(source);
+        assert_eq!(check(&record(driver().as_mut(), 8)), [], "nothing with {mute}");
+    }
+    assert!(silent > 0);
 }
 
 #[test]
@@ -185,6 +280,21 @@ fn a_driver_that_crashes_when_it_is_closed_does_not_end_the_program() {
         let mut source = driver();
         assert_eq!(check(&record(source.as_mut(), 8)), [], "{call}");
         drop(source);
+        asio_support::set(&[]);
+        assert_eq!(check(&record(driver().as_mut(), 8)), [], "the next one works after a crash in {call}");
+    }
+}
+
+#[test]
+fn a_driver_that_crashes_when_it_is_opened_does_not_end_the_program() {
+    for call in ["init", "query", "create", "start"] {
+        let Some(_one) = fake(&[("CRASH", call)]) else { return };
+        let error = open(DRIVER, 48_000).and_then(|mut source| {
+            let (writer, _reader) = capture_ring(CHANNELS, 480_000, BUFFER);
+            source.start(writer)
+        });
+        let message = error.expect_err(call).to_string();
+        assert!(message.contains("crashed"), "{call}: {message}");
         asio_support::set(&[]);
         assert_eq!(check(&record(driver().as_mut(), 8)), [], "the next one works after a crash in {call}");
     }

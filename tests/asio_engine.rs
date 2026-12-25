@@ -101,8 +101,21 @@ fn lost_audio_becomes_silence_of_the_same_length_in_every_file() {
 }
 
 #[test]
+fn a_loss_that_cannot_be_measured_is_said_in_the_window_and_in_the_take() {
+    let Some(_one) = fake(&[("PAUSE", "150:1000")]) else { return };
+    let recorder = Recorder::start(Format::Wav);
+    let status = recorder.wait("warning", |s| s.warning.is_some());
+    assert!(status.warning.unwrap().contains("may be missing"));
+    let last = recorder.stop().last_take.unwrap();
+    assert_eq!((last.status.gaps, last.status.lost_frames), (0, 0));
+    let notes = fs::read_to_string(last.status.folder.join("take.txt")).unwrap();
+    assert_eq!(notes.matches("may be missing here").count(), 1, "{notes}");
+}
+
+#[test]
 fn a_driver_that_stops_or_wants_a_restart_costs_no_more_than_the_pause() {
-    for (fault, value, reason) in [("STOP", "150", "stopped delivering"), ("BUFFER", "150:1024", "asked for a restart")]
+    for (fault, value, reason) in
+        [("STOP", "150", "stopped delivering"), ("BUFFER", "150:1024", "has to be opened again")]
     {
         // The device is gone for good: the driver crashes when it is closed.
         let Some(_one) = fake(&[(fault, value), ("CRASH", "release")]) else { return };

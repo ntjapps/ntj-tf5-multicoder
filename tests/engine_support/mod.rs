@@ -33,6 +33,8 @@ pub struct DeviceControl {
     pub opens: u32,
     pub fail_opens: u32,
     pub reopen: bool,
+    /// While set, every tick reports that the count of samples leapt.
+    pub leaps: bool,
     /// While set, closing the device does not return.
     pub hangs: bool,
     pub rate: u32,
@@ -52,6 +54,7 @@ impl Device {
             opens: 0,
             fail_opens: 0,
             reopen: false,
+            leaps: false,
             hangs: false,
             rate: 48_000,
         };
@@ -96,8 +99,9 @@ impl Source for FakeSource {
     }
 
     fn tick(&mut self) -> SourceEvents {
-        let reopen = std::mem::take(&mut self.device.control.lock().unwrap().reopen);
-        SourceEvents { reopen, ..SourceEvents::default() }
+        let mut control = self.device.control.lock().unwrap();
+        let reopen = std::mem::take(&mut control.reopen);
+        SourceEvents { reopen, count_leapt: control.leaps, ..SourceEvents::default() }
     }
 
     fn open_control_panel(&mut self) -> anyhow::Result<()> {
@@ -299,7 +303,15 @@ impl Rig {
 
     pub fn open(&self) {
         self.engine.send(Command::Open { driver: "fake".into() });
-        self.wait("running device", |s| matches!(s.device, DeviceState::Running(_)));
+        self.revive();
+    }
+
+    /// Waits until the device runs. It shows that it is alive with blocks of no length, which leave the audio as it is.
+    pub fn revive(&self) -> Status {
+        self.wait("running device", |s| {
+            self.device.push(0);
+            matches!(s.device, DeviceState::Running(_))
+        })
     }
 
     /// Returns the folder of the take.

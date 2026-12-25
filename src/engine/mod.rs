@@ -19,6 +19,9 @@ mod take;
 /// `Status::warning` begins with this when a take that was asked for could not be started.
 pub const START_FAILED: &str = "The recording could not be started";
 
+/// No take is started with less free space than this.
+pub const MIN_FREE_TO_START: u64 = 1_000_000_000;
+
 /// Who started a take, or asks for its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -63,15 +66,12 @@ pub enum Command {
 pub enum DeviceState {
     #[default]
     Closed,
-    Opening {
-        driver: String,
-    },
+    /// Being opened, or open without having delivered any audio yet.
+    Opening { driver: String },
+    /// Delivers audio.
     Running(StreamInfo),
     /// Not usable now; the engine keeps trying.
-    Lost {
-        driver: String,
-        reason: String,
-    },
+    Lost { driver: String, reason: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +82,7 @@ pub struct TakeStatus {
     pub tracks: usize,
     /// Tracks that stopped with an error: file name and reason.
     pub failed: Vec<(String, String)>,
-    /// Silence written in place of lost audio, in frames.
+    /// Lost audio, in frames. Silence was written in its place, except for what is missing at the end of the take.
     pub lost_frames: u64,
     pub gaps: u32,
 }
@@ -94,6 +94,8 @@ pub struct TakeSummary {
     pub reason: String,
     /// False when the end was not asked for (device lost, disk full, error).
     pub expected: bool,
+    /// Audio was lost at the very end, where no silence shows it.
+    pub end_missing: bool,
 }
 
 /// Whether the control thread is at work.
@@ -107,18 +109,35 @@ pub enum Health {
     Dead,
 }
 
+/// How the audio of the running take gets to the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Writing {
+    #[default]
+    Fine,
+    /// The disk takes nothing. The audio still waits in memory, for less than a minute.
+    Stalled,
+    /// The memory is full as well: what comes from the mixer now is thrown away.
+    Losing,
+}
+
 /// A copy of the engine's state; cheap enough to take for every picture of the window.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Status {
     pub health: Health,
     pub device: DeviceState,
     pub take: Option<TakeStatus>,
+    /// `take` has ended, for whatever reason, and its files are being finished. Nothing new is recorded.
+    pub finishing: bool,
+    pub writing: Writing,
     /// A recording is wanted and waits for the device or the disk: it starts, in a new folder, as soon as it can.
     /// `Command::Stop` cancels it.
     pub waiting: Option<Origin>,
-    /// Counts the takes that were asked for and could not be started; `warning` says why.
+    /// Counts the takes that were asked for and could not be started; `warning` says why. One that OBS asked for is
+    /// `waiting` instead.
     pub refused: u32,
     pub last_take: Option<TakeSummary>,
+    /// The rate at which the device really runs, about, when it is clearly not the one that it reports.
+    pub real_rate: Option<u32>,
     /// How full the ring is, 0.0 to 1.0; near 1.0 the disk or the processor is too slow.
     pub ring_fill: f32,
     /// Free bytes where the take is (or would be) written, when known.
@@ -162,6 +181,8 @@ pub struct Timing {
     pub ring: Duration,
     /// A running device without a block for this long is lost.
     pub stall: Duration,
+    /// A take that does not grow for this long, although the device delivers, is `Writing::Stalled`.
+    pub stuck: Duration,
     pub checkpoint: Duration,
     /// Every file is flushed to the disk once in this time.
     pub sync: Duration,
@@ -171,6 +192,8 @@ pub struct Timing {
     /// A device that ran this long starts again with the short pause.
     pub healthy: Duration,
     pub disk_check: Duration,
+    /// The rate of the device is measured over this long.
+    pub rate_window: Duration,
     /// Pause before a waiting take that could not be started is tried again; it doubles up to `resume_max`.
     pub resume_retry: Duration,
     pub resume_max: Duration,
@@ -185,12 +208,14 @@ impl Default for Timing {
         Self {
             ring: Duration::from_secs(10),
             stall: Duration::from_secs(2),
+            stuck: Duration::from_secs(2),
             checkpoint: Duration::from_secs(2),
             sync: Duration::from_secs(10),
             reconnect_first: Duration::from_millis(500),
             reconnect_max: Duration::from_secs(5),
             healthy: Duration::from_secs(10),
             disk_check: Duration::from_secs(1),
+            rate_window: Duration::from_secs(10),
             resume_retry: Duration::from_secs(5),
             resume_max: Duration::from_secs(60),
             silent: Duration::from_secs(10),
@@ -206,7 +231,7 @@ pub type SinkFactory = Box<dyn FnMut(&Path, TrackSpec) -> io::Result<Box<dyn Tra
 pub struct Parts {
     pub open: SourceOpener,
     pub create: SinkFactory,
-    pub disk_free: free_space::Ask,
+    pub disk_free: free_space::Ask<Option<u64>>,
     pub timing: Timing,
 }
 
@@ -284,7 +309,7 @@ impl Engine {
             // The files were finished while the thread unwound.
             if let Some(take) = status.take.take() {
                 let reason = "internal error in the recorder".to_owned();
-                status.last_take = Some(TakeSummary { status: take, reason, expected: false });
+                status.last_take = Some(TakeSummary { status: take, reason, expected: false, end_missing: false });
             }
         } else if lock(&self.shared.beat).elapsed() > self.silent {
             status.health = Health::Silent;

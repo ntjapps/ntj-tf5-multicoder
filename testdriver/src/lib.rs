@@ -11,15 +11,23 @@
 //! | `RATE=hz` | sample rate after loading (48000) |
 //! | `CLOCK=external` | the rate cannot be set |
 //! | `GRANULARITY=-1` | buffer sizes in powers of two, 64 to 4096 |
-//! | `INPUT_ONLY=refuse` | buffers without outputs are refused; `mute`: they are taken, but nothing is delivered |
+//! | `INPUT_ONLY=refuse` | buffers without outputs are refused |
+//! | `MUTE=inputs` or `outputs` | nothing is delivered when there are only inputs, or when there are outputs too |
 //! | `TIMEINFO=0` | only `bufferSwitch` is called |
-//! | `GAP=block:frames` | the sample position jumps before this block |
+//! | `POSITION=none` | the driver never says a sample position |
+//! | `GAP=block:frames` | audio is lost before this block: time passes, and the sample position jumps |
+//! | `LEAP=block:frames` | the reported position jumps although nothing is lost |
+//! | `PAUSE=block:ms` | audio is lost before this block, but the reported position goes on as if it were not |
+//! | `LATE=block:ms` | this block comes late, and the ones that were held up follow at once; nothing is lost |
+//! | `HANG=block:ms` | `outputReady`, called from inside this callback, does not return for this long |
 //! | `RESET=block`, `RESYNC=block`, `OVERLOAD=block` | the message is sent before this block |
 //! | `RATE_CHANGE=block:hz` | `sampleRateDidChange` is called |
 //! | `STOP=block` | no callback from this block on |
 //! | `BUFFER=block:frames` | the preferred buffer size changes, with a reset request |
 //! | `RESET_IN=create` or `start` | a reset request from inside this call, each time |
-//! | `CRASH=stop` or `release` | this call raises an exception, as for a device that is gone |
+//! | `SLOW=inputs` or `outputs` | `start` fails after 2 s when there are only inputs, or when there are outputs too |
+//! | `CRASH=init`, `query`, `create`, `start`, `stop` or `release` | this call raises an exception, as for a device that is gone |
+//! | `CRASH=running` | as `stop`, but the driver goes on calling back |
 
 #![cfg(windows)]
 
@@ -80,6 +88,11 @@ fn bytes_of(sample_type: i32) -> usize {
 #[derive(Debug, Clone, Copy, Default)]
 struct Faults {
     gap: Option<(u64, u64)>,
+    leap: Option<(u64, u64)>,
+    pause: Option<(u64, u64)>,
+    late: Option<(u64, u64)>,
+    hang: Option<(u64, u64)>,
+    no_position: bool,
     reset: Option<u64>,
     resync: Option<u64>,
     overload: Option<u64>,
@@ -93,9 +106,9 @@ struct Settings {
     external_clock: bool,
     granularity: i32,
     refuse_input_only: bool,
-    /// Input-only buffers are taken, but then nothing is delivered.
-    mute_input_only: bool,
+    mute: Option<String>,
     reset_in: Option<String>,
+    slow: Option<String>,
     crash: Option<String>,
     time_info: bool,
     faults: Faults,
@@ -122,12 +135,18 @@ impl Settings {
             external_clock: variable("CLOCK").as_deref() == Some("external"),
             granularity: number("GRANULARITY").unwrap_or(0),
             refuse_input_only: variable("INPUT_ONLY").as_deref() == Some("refuse"),
-            mute_input_only: variable("INPUT_ONLY").as_deref() == Some("mute"),
+            mute: variable("MUTE"),
             reset_in: variable("RESET_IN"),
+            slow: variable("SLOW"),
             crash: variable("CRASH"),
             time_info: variable("TIMEINFO").as_deref() != Some("0"),
             faults: Faults {
                 gap: pair("GAP"),
+                leap: pair("LEAP"),
+                pause: pair("PAUSE"),
+                late: pair("LATE"),
+                hang: pair("HANG"),
+                no_position: variable("POSITION").as_deref() == Some("none"),
                 reset: number("RESET"),
                 resync: number("RESYNC"),
                 overload: number("OVERLOAD"),
@@ -167,6 +186,8 @@ struct Driver {
     interface: IAsio,
     references: AtomicU32,
     settings: Settings,
+    /// The next `outputReady` hangs for so many milliseconds, or hangs now. 0: it does not.
+    hang: Arc<AtomicU64>,
     /// Of the next callback's first sample; read without the lock, from inside the callback.
     position: Arc<AtomicU64>,
     preferred: Arc<AtomicI32>,
@@ -183,6 +204,7 @@ struct Stream {
     frames: usize,
     /// Channel and address of both halves, per input.
     inputs: Vec<(usize, [usize; 2])>,
+    hang: Arc<AtomicU64>,
     position: Arc<AtomicU64>,
     preferred: Arc<AtomicI32>,
     stop: Arc<AtomicBool>,
@@ -196,21 +218,29 @@ impl Stream {
             unsafe { (callbacks.asio_message)(which, 0, null_mut(), null_mut()) };
         };
         let size = bytes_of(self.sample_type);
-        let started = Instant::now();
+        let mut started = Instant::now();
         let mut position = FIRST_POSITION;
+        // What the driver says beyond the true position.
+        let mut leapt = 0;
         let mut block = 0;
         while !self.stop.load(SeqCst) {
+            let now = |fault: Option<(u64, u64)>| fault.filter(|(at, _)| *at == block).map(|(_, value)| value);
+            if let Some(frames) = now(self.faults.gap) {
+                started += Duration::from_secs_f64(frames as f64 / self.rate);
+                position += frames;
+            }
+            if let Some(ms) = now(self.faults.pause) {
+                started += Duration::from_millis(ms);
+            }
+            leapt += now(self.faults.leap).unwrap_or(0);
             let due = started + Duration::from_secs_f64((block + 1) as f64 * self.frames as f64 / self.rate);
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            std::thread::sleep(Duration::from_millis(now(self.faults.late).unwrap_or(0)));
+            self.hang.store(now(self.faults.hang).unwrap_or(0), SeqCst);
             if self.faults.stop.is_some_and(|at| block >= at) {
                 // A stalled driver: time passes, nothing is delivered.
                 block += 1;
                 continue;
-            }
-            if let Some((at, frames)) = self.faults.gap
-                && at == block
-            {
-                position += frames;
             }
             for (fault, which) in [
                 (self.faults.reset, selector::RESET_REQUEST),
@@ -242,13 +272,16 @@ impl Stream {
                     encode(self.sample_type, signal(channel, position + frame as u64), out);
                 }
             }
-            self.position.store(position, SeqCst);
+            self.position.store(position + leapt, SeqCst);
             if self.time_info {
                 // SAFETY: all of these structures are plain numbers.
                 let mut time: Time = unsafe { std::mem::zeroed() };
-                time.time_info.sample_position = Split64::new(position);
+                time.time_info.sample_position = Split64::new(position + leapt);
                 time.time_info.sample_rate = self.rate;
-                time.time_info.flags = time_flags::SAMPLE_POSITION_VALID | time_flags::SAMPLE_RATE_VALID;
+                time.time_info.flags = time_flags::SAMPLE_RATE_VALID;
+                if !self.faults.no_position {
+                    time.time_info.flags |= time_flags::SAMPLE_POSITION_VALID;
+                }
                 // SAFETY: the host's callback, with a structure that outlives the call.
                 unsafe { (callbacks.buffer_switch_time_info)(&mut time, half as i32, abi::TRUE) };
             } else {
@@ -275,6 +308,7 @@ impl Driver {
             interface: IAsio { vtbl: &VTBL },
             references: AtomicU32::new(1),
             settings: Settings::read(),
+            hang: Arc::default(),
             position: Arc::default(),
             preferred: Arc::new(AtomicI32::new(PREFERRED)),
             state: Mutex::new(state),
@@ -292,12 +326,22 @@ impl Driver {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn crash_in(&self, call: &str) {
+        if self.settings.crash.as_deref() == Some(call) {
+            crash();
+        }
+    }
+
     fn halt(&self) {
         let thread = {
             let mut state = self.state();
             state.stop.store(true, SeqCst);
             state.thread.take()
         };
+        // A thread that hangs is not waited for. It ends when it comes back.
+        if self.hang.load(SeqCst) != 0 {
+            return;
+        }
         // Joined without the lock: the thread may be inside a callback that asks the driver something.
         if let Some(thread) = thread {
             let _ = thread.join();
@@ -357,9 +401,7 @@ unsafe extern "system" fn release(this: *mut IAsio) -> u32 {
     let driver = unsafe { Driver::of(this) };
     let left = driver.references.fetch_sub(1, SeqCst) - 1;
     if left == 0 {
-        if driver.settings.crash.as_deref() == Some("release") {
-            crash();
-        }
+        driver.crash_in("release");
         driver.halt();
         // SAFETY: the last reference; made by `Box::into_raw`.
         drop(unsafe { Box::from_raw(this.cast::<Driver>()) });
@@ -368,7 +410,9 @@ unsafe extern "system" fn release(this: *mut IAsio) -> u32 {
     left
 }
 
-unsafe extern "system" fn init(_: *mut IAsio, _window: *mut c_void) -> i32 {
+unsafe extern "system" fn init(this: *mut IAsio, _window: *mut c_void) -> i32 {
+    // SAFETY: a live driver.
+    unsafe { Driver::of(this) }.crash_in("init");
     abi::TRUE
 }
 
@@ -389,7 +433,13 @@ unsafe extern "system" fn get_error_message(_: *mut IAsio, out: *mut c_char) {
 unsafe extern "system" fn start(this: *mut IAsio) -> i32 {
     // SAFETY: a live driver.
     let driver = unsafe { Driver::of(this) };
+    driver.crash_in("start");
     let mut state = driver.state();
+    let kind = if state.buffers.iter().all(|b| b.is_input) { "inputs" } else { "outputs" };
+    if driver.settings.slow.as_deref() == Some(kind) {
+        std::thread::sleep(Duration::from_secs(2));
+        return abi::HW_MALFUNCTION;
+    }
     let Some(callbacks) = state.callbacks else { return abi::INVALID_MODE };
     if state.thread.is_some() {
         return abi::INVALID_MODE;
@@ -418,7 +468,7 @@ unsafe extern "system" fn start(this: *mut IAsio) -> i32 {
                 && (callbacks.asio_message)(selector::SUPPORTS_TIME_INFO, 0, null_mut(), null_mut()) == 1
         };
     let mut faults = settings.faults;
-    if settings.mute_input_only && state.buffers.iter().all(|b| b.is_input) {
+    if settings.mute.as_deref() == Some(kind) {
         faults.stop = Some(0);
     }
     let stream = Stream {
@@ -429,6 +479,7 @@ unsafe extern "system" fn start(this: *mut IAsio) -> i32 {
         rate: state.rate,
         frames: state.frames,
         inputs,
+        hang: driver.hang.clone(),
         position: driver.position.clone(),
         preferred: driver.preferred.clone(),
         stop: state.stop.clone(),
@@ -444,16 +495,16 @@ unsafe extern "system" fn start(this: *mut IAsio) -> i32 {
 unsafe extern "system" fn stop(this: *mut IAsio) -> i32 {
     // SAFETY: a live driver.
     let driver = unsafe { Driver::of(this) };
+    driver.crash_in("running");
     driver.halt();
-    if driver.settings.crash.as_deref() == Some("stop") {
-        crash();
-    }
+    driver.crash_in("stop");
     abi::OK
 }
 
-unsafe extern "system" fn get_channels(_: *mut IAsio, inputs: *mut i32, outputs: *mut i32) -> i32 {
-    // SAFETY: the caller's places for the result.
+unsafe extern "system" fn get_channels(this: *mut IAsio, inputs: *mut i32, outputs: *mut i32) -> i32 {
+    // SAFETY: a live driver and the caller's places for the result.
     unsafe {
+        Driver::of(this).crash_in("query");
         inputs.write(CHANNELS as i32);
         outputs.write(CHANNELS as i32);
     }
@@ -529,6 +580,9 @@ unsafe extern "system" fn set_clock_source(_: *mut IAsio, _: i32) -> i32 {
 unsafe extern "system" fn get_sample_position(this: *mut IAsio, position: *mut Split64, time: *mut Split64) -> i32 {
     // SAFETY: a live driver and the caller's places for the result.
     unsafe {
+        if Driver::of(this).settings.faults.no_position {
+            return abi::NOT_PRESENT;
+        }
         position.write(Split64::new(Driver::of(this).position.load(SeqCst)));
         time.write(Split64::default());
     }
@@ -562,6 +616,7 @@ unsafe extern "system" fn create_buffers(
     // SAFETY: a live driver; `count` entries and the callbacks, as the host promises.
     unsafe {
         let driver = Driver::of(this);
+        driver.crash_in("create");
         let infos = std::slice::from_raw_parts_mut(infos, count.max(0) as usize);
         let mut state = driver.state();
         if state.callbacks.is_some() || frames != driver.preferred.load(SeqCst) {
@@ -612,6 +667,11 @@ unsafe extern "system" fn future(_: *mut IAsio, _: i32, _: *mut c_void) -> i32 {
     abi::NOT_PRESENT
 }
 
-unsafe extern "system" fn output_ready(_: *mut IAsio) -> i32 {
+unsafe extern "system" fn output_ready(this: *mut IAsio) -> i32 {
+    // Kept alive by itself: nothing else is touched after the pause.
+    // SAFETY: a live driver.
+    let hang = unsafe { Driver::of(this) }.hang.clone();
+    std::thread::sleep(Duration::from_millis(hang.load(SeqCst)));
+    hang.store(0, SeqCst);
     abi::OK
 }

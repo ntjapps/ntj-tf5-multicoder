@@ -218,5 +218,6 @@ fn a_device_at_another_rate_is_refused() {
     let status = rig.wait("refusal", |s| matches!(s.device, DeviceState::Lost { .. }));
     assert!(matches!(status.device, DeviceState::Lost { reason, .. } if reason.contains("96000 Hz")));
     rig.device.control.lock().unwrap().rate = 44_100;
-    rig.wait("running device", |s| matches!(&s.device, DeviceState::Running(i) if i.sample_rate == 44_100));
+    let status = rig.revive();
+    assert!(matches!(status.device, DeviceState::Running(info) if info.sample_rate == 44_100));
 }

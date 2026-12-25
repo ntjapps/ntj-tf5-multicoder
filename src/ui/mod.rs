@@ -1,4 +1,4 @@
-//! The window, written against `egui` only, so that it is tested without Windows. `src/bin/gui` puts it in a real one.
+//! The window, written against `egui` only, so that it is tested without a screen. `src/bin/gui` puts it in a real one.
 //! `App::logic` does the work and runs also while the window is minimised; `App::ui` only draws and takes clicks.
 
 mod meter;
@@ -8,21 +8,25 @@ mod text;
 mod theme;
 mod view;
 
-use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use egui::ViewportCommand;
 
-use crate::engine::{Command, DeviceState, Engine, Health, Meters, Origin, Status, TakeConfig, TakeSummary, Track};
+use crate::disk::{self, Disk};
+use crate::engine::{
+    Command, DeviceState, Engine, Health, MIN_FREE_TO_START, Meters, Origin, Status, TakeConfig, TakeSummary, Track,
+    Writing,
+};
 use crate::free_space::{self, FreeSpace};
 use crate::obs::{Follow, FollowAction, ObsEvent, ObsLink, ObsState};
 use crate::settings::{ChannelSetting, ObsSettings, Settings};
 use crate::sink::{DEFAULT_MP3_BITRATE, MP3_BITRATES};
-use crate::source::{MAX_CHANNELS, TEST_SIGNAL};
+use crate::source::{MAX_CHANNELS, TEST_SIGNAL, is_preferred, preference};
 
 use meter::Meter;
 
@@ -33,6 +37,8 @@ const DOUBLE_CLICK_GUARD: Duration = Duration::from_millis(800);
 /// A disk that was asleep needs a while for the first file.
 const START_TIMEOUT: Duration = Duration::from_secs(10);
 const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// A recorder that does not answer is not waited for any longer when the program is to be closed.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(60);
 const SILENCE_AFTER: Duration = Duration::from_secs(10);
 /// A channel that had a signal is reported when it was all zeros for this long. Long, because a muted source may be.
 const QUIET_AFTER: Duration = Duration::from_secs(30);
@@ -45,6 +51,8 @@ const HIDDEN_FOR: Duration = Duration::from_secs(60);
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// The OBS link is started again this long after the last key in its settings.
 const OBS_DELAY: Duration = Duration::from_secs(1);
+/// Pause between two looks for a mixer that was switched on after the program.
+const DRIVERS_EVERY: Duration = Duration::from_secs(3);
 const DISK_EVERY: Duration = Duration::from_secs(5);
 const POWER_EVERY: Duration = Duration::from_secs(5);
 
@@ -69,22 +77,20 @@ impl Recorder for Engine {
     }
 }
 
-/// For a program that keeps a second handle, to end the recording when Windows shuts down.
-impl<R: Recorder> Recorder for Rc<RefCell<Option<R>>> {
+/// For a program that keeps a second handle, to end the recording when the system shuts down.
+impl<R: Recorder> Recorder for &Mutex<Option<R>> {
     fn send(&mut self, command: Command) {
-        if let Ok(mut slot) = self.try_borrow_mut()
-            && let Some(recorder) = slot.as_mut()
-        {
+        if let Some(recorder) = self.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
             recorder.send(command);
         }
     }
 
     fn status(&self) -> Status {
-        self.try_borrow().ok().and_then(|slot| slot.as_ref().map(Recorder::status)).unwrap_or_default()
+        self.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(Recorder::status).unwrap_or_default()
     }
 
     fn meters(&self) -> Arc<Meters> {
-        let meters = self.try_borrow().ok().and_then(|slot| slot.as_ref().map(Recorder::meters));
+        let meters = self.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(Recorder::meters);
         meters.unwrap_or_else(|| Meters::new(0))
     }
 }
@@ -109,8 +115,9 @@ type Save = dyn Fn(&Settings) -> io::Result<()>;
 
 /// Everything outside the window that it calls, so that tests can stand in for it.
 pub struct Env {
-    pub list_drivers: Box<dyn Fn() -> Vec<String>>,
-    pub disk_free: free_space::Ask,
+    /// Also called on another thread, because it may block.
+    pub list_drivers: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    pub disk: free_space::Ask<Disk>,
     pub on_battery: Box<dyn Fn() -> bool>,
     pub save: Box<Save>,
     pub start_obs: Box<dyn Fn(ObsSettings) -> Box<dyn ObsHandle>>,
@@ -124,8 +131,8 @@ pub struct Env {
 impl Env {
     pub fn system(default_folder: Option<PathBuf>, cloud_folders: Vec<PathBuf>) -> Self {
         Self {
-            list_drivers: Box::new(crate::source::list_drivers),
-            disk_free: Arc::new(crate::platform::disk_free),
+            list_drivers: Arc::new(crate::source::list_drivers),
+            disk: Arc::new(disk::look),
             on_battery: Box::new(crate::platform::on_battery),
             save: Box::new(Settings::save),
             start_obs: Box::new(|settings| -> Box<dyn ObsHandle> { Box::new(ObsLink::start(settings)) }),
@@ -183,6 +190,10 @@ pub struct App {
     status: Status,
     drivers: Vec<String>,
     driver: Option<String>,
+    /// The user chose the driver, now or earlier. One that the program chose may be replaced by a better one.
+    driver_chosen: bool,
+    listing: Option<Receiver<Vec<String>>>,
+    drivers_listed: Instant,
     /// Number of strips. `meters` has this length, `settings.channels` at least this.
     inputs: usize,
     meters: Vec<Meter>,
@@ -219,13 +230,15 @@ pub struct App {
     problem: Option<String>,
 
     unsaved: Option<Instant>,
-    space: FreeSpace,
-    disk: Option<u64>,
+    space: FreeSpace<Disk>,
+    disk: Disk,
     disk_checked: Option<(Instant, PathBuf)>,
     on_battery: bool,
     power_checked: Option<Instant>,
     ask_close: bool,
     quitting: bool,
+    /// Since when the recorder has not answered.
+    silent_since: Option<Instant>,
     about: bool,
     actions: Vec<Action>,
     styled: bool,
@@ -241,10 +254,14 @@ impl App {
         }
         let now = (env.now)();
         let status = recorder.status();
+        let driver = settings.driver.clone().filter(|driver| driver != TEST_SIGNAL);
         let mut app = Self {
             recorder,
             drivers: (env.list_drivers)(),
-            driver: settings.driver.clone().filter(|driver| driver != TEST_SIGNAL),
+            driver_chosen: driver.is_some(),
+            driver,
+            listing: None,
+            drivers_listed: now,
             inputs: 0,
             meters: Vec::new(),
             link: None,
@@ -271,13 +288,14 @@ impl App {
             save_error: None,
             problem: None,
             unsaved: None,
-            space: FreeSpace::new(env.disk_free.clone()),
-            disk: None,
+            space: FreeSpace::new(env.disk.clone()),
+            disk: Disk::default(),
             disk_checked: None,
             on_battery: false,
             power_checked: None,
             ask_close: false,
             quitting: false,
+            silent_since: None,
             about: false,
             actions: Vec::new(),
             styled: false,
@@ -286,12 +304,10 @@ impl App {
             env,
         };
         app.set_inputs(app.settings.channels.len());
-        // Only a driver that is made for this is loaded without being asked for.
-        if app.driver.is_none() {
-            app.driver = app.drivers.first().filter(|name| preferred(name)).cloned();
-        }
         if let Some(driver) = app.driver.clone() {
             app.recorder.send(Command::Open { driver });
+        } else {
+            app.open_the_best();
         }
         app.restart_obs();
         app
@@ -345,6 +361,7 @@ impl App {
         let status = self.recorder.status();
         self.observe(status, now);
         self.read_meters(now);
+        self.look_for_the_mixer(now);
         self.follow_obs(now);
         if self.phase().shows_stop() != self.button_stops {
             self.button_stops = !self.button_stops;
@@ -366,7 +383,8 @@ impl App {
 
     fn phase(&self) -> Phase {
         if let Some(take) = &self.status.take {
-            if self.stopping.is_some() { Phase::Stopping } else { Phase::Recording(take.origin) }
+            let ending = self.stopping.is_some() || self.status.finishing;
+            if ending { Phase::Stopping } else { Phase::Recording(take.origin) }
         } else if let Some((origin, _)) = self.pending {
             Phase::Starting(origin)
         } else if let Some(origin) = self.status.waiting {
@@ -436,7 +454,18 @@ impl App {
             self.hidden_warning = status.warning.clone().map(|text| Hidden { text, at: now, lost_frames });
         }
 
+        if status.health == Health::Silent {
+            self.silent_since.get_or_insert(now);
+        } else {
+            self.silent_since = None;
+        }
+
         self.status = status;
+    }
+
+    /// While the disk takes nothing the meters stand still, and say nothing about the mixer.
+    fn hears_the_mixer(&self) -> bool {
+        matches!(self.phase(), Phase::Recording(_)) && self.status.writing == Writing::Fine
     }
 
     fn set_inputs(&mut self, count: usize) {
@@ -460,8 +489,8 @@ impl App {
 
     /// Numbers (from 1) of the recorded channels that have delivered nothing but silence.
     fn silent_channels(&self) -> Vec<usize> {
-        let long_enough = matches!(self.phase(), Phase::Recording(_))
-            && (self.env.now)().saturating_duration_since(self.take_since) >= SILENCE_AFTER;
+        let long_enough =
+            self.hears_the_mixer() && (self.env.now)().saturating_duration_since(self.take_since) >= SILENCE_AFTER;
         if !long_enough {
             return Vec::new();
         }
@@ -474,7 +503,7 @@ impl App {
     /// Numbers of the recorded channels that had a signal in this take and have none at all any more, and whether that
     /// is every one that had.
     fn quiet_channels(&self) -> (Vec<usize>, bool) {
-        if !matches!(self.phase(), Phase::Recording(_)) {
+        if !self.hears_the_mixer() {
             return (Vec::new(), false);
         }
         let now = (self.env.now)();
@@ -497,7 +526,7 @@ impl App {
     }
 
     fn folder_is_in_a_cloud(&self) -> bool {
-        // Windows does not care about upper and lower case.
+        // Windows and macOS do not care about upper and lower case.
         let lower = |path: &Path| path.to_string_lossy().to_lowercase();
         let Some(folder) = self.folder().map(|folder| lower(&folder)) else { return false };
         self.env.cloud_folders.iter().any(|cloud| Path::new(&folder).starts_with(lower(cloud)))
@@ -527,7 +556,13 @@ impl App {
             ) {
                 self.obs_wants = false;
             }
-            match self.follow.on_event(&event, self.phase().running()) {
+            // A take that ended by itself may go on once its files are finished: a stop is about that too.
+            let goes_on = self.status.take.as_ref().filter(|_| self.status.finishing && self.stopping.is_none());
+            let running = match (&event, goes_on) {
+                (ObsEvent::RecordingStopped, Some(take)) => Some(take.origin),
+                _ => self.phase().running(),
+            };
+            match self.follow.on_event(&event, running) {
                 Some(FollowAction::Start) => self.obs_wants = true,
                 Some(FollowAction::Stop) => {
                     self.obs_wants = false;
@@ -573,7 +608,9 @@ impl App {
         }
         match &self.status.device {
             DeviceState::Closed => {
-                return Some("No driver is running. Choose the driver of the mixer under Settings.".to_owned());
+                return Some(
+                    "No driver is running. Switch the mixer on, or choose its driver under Settings.".to_owned(),
+                );
             }
             DeviceState::Opening { driver } => return Some(format!("No driver is running yet: opening {driver}.")),
             _ if self.status.health == Health::Silent => {
@@ -590,6 +627,13 @@ impl App {
             Some("No channel is ticked.".to_owned())
         } else if self.folder().is_none() {
             Some("No folder is set. Choose one under Settings.".to_owned())
+        } else if self.disk.unusable {
+            let why = "Nothing can be written to the folder for the recordings. Is its disk plugged in? Choose another \
+                       folder under Settings.";
+            Some(why.to_owned())
+        } else if let Some(free) = self.disk.free.filter(|free| *free < MIN_FREE_TO_START) {
+            let free = text::gigabytes(free);
+            Some(format!("The disk is full: only {free} are free. Delete old recordings or choose another folder."))
         } else {
             None
         }
@@ -641,17 +685,61 @@ impl App {
         self.stop(Origin::User);
     }
 
+    /// On macOS and Linux a mixer that is off is not in the list, so it is looked for until the user has chosen.
+    fn look_for_the_mixer(&mut self, now: Instant) {
+        match self.listing.as_ref().map(Receiver::try_recv) {
+            Some(Err(TryRecvError::Empty)) => return,
+            Some(answer) => {
+                self.listing = None;
+                self.drivers_listed = now;
+                if let Ok(drivers) = answer
+                    && !self.driver_chosen
+                    && !self.busy()
+                {
+                    self.drivers = drivers;
+                    self.open_the_best();
+                }
+            }
+            None => {}
+        }
+        if self.driver_chosen || self.busy() || now.saturating_duration_since(self.drivers_listed) < DRIVERS_EVERY {
+            return;
+        }
+        let (send, receive) = channel();
+        let list = self.env.list_drivers.clone();
+        let thread = thread::Builder::new().name("list drivers".into()).spawn(move || {
+            // Fails only when the window is gone.
+            let _ = send.send(list());
+        });
+        self.drivers_listed = now;
+        self.listing = thread.is_ok().then_some(receive);
+    }
+
+    /// Opens the first driver of the list if it is made for this and better than the one that is open. One that is only
+    /// as good is left: a mixer that is away must not be given up for another device.
+    fn open_the_best(&mut self) {
+        let Some(best) = self.drivers.first().filter(|name| is_preferred(name)).cloned() else { return };
+        if self.driver.as_ref().is_none_or(|open| preference(&best) < preference(open)) {
+            self.open_driver(best);
+        }
+    }
+
     pub fn select_driver(&mut self, driver: String) {
         // A list that was open when a recording started can still be clicked.
         if self.busy() {
             return;
         }
-        self.driver = Some(driver.clone());
+        self.driver_chosen = true;
         // Never remembered: it would be recorded instead of the mixer the next time.
         if driver != TEST_SIGNAL {
             self.settings.driver = Some(driver.clone());
             self.changed();
         }
+        self.open_driver(driver);
+    }
+
+    fn open_driver(&mut self, driver: String) {
+        self.driver = Some(driver.clone());
         self.meters.iter_mut().for_each(|meter| *meter = Meter::default());
         self.recorder.send(Command::Open { driver });
     }
@@ -668,16 +756,16 @@ impl App {
     fn check_disk(&mut self, now: Instant) {
         let answer = self.space.answer();
         if self.status.take.is_some() {
-            self.disk = self.status.disk_free.or(self.disk);
+            self.disk.free = self.status.disk_free.or(self.disk.free);
             self.disk_checked = None;
             return;
         }
         let Some(folder) = self.folder() else {
-            self.disk = None;
+            self.disk = Disk::default();
             return;
         };
-        if let Some((_, free)) = answer.filter(|(asked, _)| *asked == folder) {
-            self.disk = free;
+        if let Some((_, disk)) = answer.filter(|(asked, _)| *asked == folder) {
+            self.disk = disk;
         }
         let fresh = self
             .disk_checked
@@ -685,7 +773,7 @@ impl App {
             .is_some_and(|(at, checked)| *checked == folder && now.saturating_duration_since(*at) < DISK_EVERY);
         if !fresh {
             if self.disk_checked.as_ref().is_some_and(|(_, checked)| *checked != folder) {
-                self.disk = None;
+                self.disk = Disk::default();
             }
             self.space.check(&folder);
             self.disk_checked = Some((now, folder));
@@ -694,7 +782,9 @@ impl App {
 
     fn handle_close(&mut self, ctx: &egui::Context) {
         // "Stop and close" closes only when the take is over, so that the window shows the files being finished.
-        let done = self.quitting && self.status.take.is_none();
+        let silent = self.silent_since.map(|t| (self.env.now)().saturating_duration_since(t));
+        let given_up = silent.is_some_and(|silent| silent > QUIT_TIMEOUT);
+        let done = self.quitting && (self.status.take.is_none() || given_up);
         if ctx.input(|i| i.viewport().close_requested()) && self.busy() && !done {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -705,8 +795,4 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
-}
-
-fn preferred(driver: &str) -> bool {
-    driver.starts_with("Yamaha Steinberg USB") || driver.starts_with("Dante Virtual Soundcard")
 }
