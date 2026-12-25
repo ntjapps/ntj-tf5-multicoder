@@ -1,0 +1,350 @@
+//! The frame of the window: button and state on top, problems under it, health at the bottom, and the dialogs.
+
+use egui::{Align, Button, CentralPanel, Color32, Frame, Id, Layout, Modal, Panel, RichText, Sense, Ui, vec2};
+
+use crate::engine::{DeviceState, Health, Origin, START_FAILED};
+use crate::sink::TrackSpec;
+
+use super::{App, Hidden, Phase, STOP_TIMEOUT, text, theme};
+
+impl App {
+    pub fn ui(&mut self, ui: &mut Ui) {
+        Panel::top("header").show(ui, |ui| {
+            ui.add_space(6.0);
+            self.header(ui);
+            self.banners(ui);
+            ui.add_space(6.0);
+        });
+        Panel::bottom("health").show(ui, |ui| self.health(ui));
+        Panel::right("settings").exact_size(350.0).resizable(false).show(ui, |ui| self.settings_panel(ui));
+        CentralPanel::default().show(ui, |ui| self.strips(ui));
+        self.dialogs(ui.ctx());
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        let phase = self.phase();
+        let reason = self.disabled_reason();
+        ui.horizontal(|ui| {
+            let (label, fill) = if phase.shows_stop() { ("STOP", theme::BRIGHT_RED) } else { ("RECORD", theme::RED) };
+            let button = Button::new(RichText::new(label).size(38.0).strong().color(Color32::WHITE))
+                .fill(fill)
+                .min_size(vec2(250.0, 92.0));
+            let enabled = match phase {
+                Phase::Idle => reason.is_none(),
+                Phase::Stopping => false,
+                _ => true,
+            };
+            if ui.add_enabled(enabled, button).clicked() {
+                self.press();
+            }
+            ui.add_space(12.0);
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let elapsed = self.status.take.as_ref().map(|take| take.elapsed);
+                let colour = if elapsed.is_some() { Color32::WHITE } else { theme::GREY };
+                let time = text::clock(elapsed.unwrap_or_default());
+                ui.label(RichText::new(time).monospace().size(72.0).color(colour));
+                ui.with_layout(Layout::top_down(Align::Min), |ui| self.state_words(ui, phase, reason));
+            });
+        });
+    }
+
+    /// The state in words, with a colour and a shape.
+    fn state_words(&self, ui: &mut Ui, phase: Phase, reason: Option<String>) {
+        let (word, colour, detail) = match phase {
+            Phase::Idle => match reason {
+                None => {
+                    let failed = self.status.last_take.as_ref().is_some_and(|last| !last.status.failed.is_empty());
+                    let detail = match (self.finished, failed) {
+                        (true, false) => "The files are finished. Press RECORD to start.",
+                        (true, true) => "Finished, but some files have errors: see take.txt. Press RECORD to start.",
+                        _ => "Press RECORD to start.",
+                    };
+                    ("READY", theme::GREEN, detail.to_owned())
+                }
+                Some(reason) => ("NOT READY", theme::AMBER, reason),
+            },
+            Phase::Starting(_) => ("STARTING...", theme::AMBER, "Creating the files.".to_owned()),
+            Phase::Recording(_) if self.status.health == Health::Silent => (
+                "THE RECORDER DOES NOT ANSWER",
+                theme::AMBER,
+                "The files may still be written. Start another recorder if you can, then restart this program."
+                    .to_owned(),
+            ),
+            Phase::Recording(origin) => {
+                let take = self.status.take.as_ref();
+                let tracks = take.map_or(0, |take| take.tracks);
+                let name = take.and_then(|take| take.folder.file_name()).unwrap_or_default().to_string_lossy();
+                let by = if origin == Origin::Obs { " Started by OBS." } else { "" };
+                ("RECORDING", theme::BRIGHT_RED, format!("{tracks} files in \"{name}\".{by}"))
+            }
+            Phase::Stopping => {
+                let since = self.stopping.map(|t| (self.env.now)().saturating_duration_since(t)).unwrap_or_default();
+                let detail = if since > STOP_TIMEOUT {
+                    "Still finishing the files, the disk is slow. Do not switch off the PC."
+                } else {
+                    "Finishing the files."
+                };
+                ("STOPPING...", theme::AMBER, detail.to_owned())
+            }
+            Phase::Waiting(_) if self.status.health == Health::Silent => (
+                "NOT RECORDING",
+                theme::BRIGHT_RED,
+                "The driver does not answer. Close this program and start it again.".to_owned(),
+            ),
+            Phase::Waiting(_) if matches!(self.status.device, DeviceState::Running(_)) => (
+                "NOT RECORDING, TRYING AGAIN",
+                theme::AMBER,
+                "Recording goes on by itself as soon as it can. STOP gives up.".to_owned(),
+            ),
+            Phase::Waiting(_) => (
+                "WAITING FOR THE MIXER",
+                theme::AMBER,
+                "Nothing is recorded now. Recording goes on when the mixer answers. STOP gives up.".to_owned(),
+            ),
+        };
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            match phase {
+                Phase::Recording(_) => ui.painter().circle_filled(rect.center(), 14.0, colour),
+                Phase::Idle if colour == theme::GREEN => {
+                    ui.painter().circle_stroke(rect.center(), 12.0, egui::Stroke::new(4.0, colour))
+                }
+                _ => ui.painter().rect_filled(rect.shrink(4.0), 2.0, colour),
+            };
+            ui.label(RichText::new(word).size(30.0).strong().color(colour));
+        });
+        ui.label(detail);
+    }
+
+    fn banners(&mut self, ui: &mut Ui) {
+        if self.status.health == Health::Dead {
+            let message = "THE RECORDER STOPPED because of an error inside it. Restart the program.";
+            banner(ui, theme::RED, Color32::WHITE, message, None);
+        }
+        if self.uses_test_signal() {
+            let message = "TEST SIGNAL: the mixer is NOT recorded. Choose the driver of the mixer under Settings.";
+            banner(ui, theme::RED, Color32::WHITE, message, None);
+        }
+        if let Some(ended) = &self.ended {
+            let message = format!(
+                "A RECORDING ENDED UNEXPECTEDLY after {}: {}. Files are in {}",
+                text::clock(ended.status.elapsed),
+                ended.reason,
+                ended.status.folder.display()
+            );
+            if banner(ui, theme::RED, Color32::WHITE, &message, Some("OK, I have seen it")) {
+                self.ended = None;
+            }
+        }
+        if let Some(warning) = &self.start_failed {
+            let why = warning.as_deref().unwrap_or("the reason is not known");
+            let why = why.trim_start_matches(START_FAILED).trim_start_matches(": ");
+            let message = format!("THE RECORDING DID NOT START: {why}");
+            if banner(ui, theme::RED, Color32::WHITE, &message, Some("Close this")) {
+                self.start_failed = None;
+            }
+        }
+        if self.start_is_late() {
+            let message = "NOT RECORDING YET: the recorder does not answer. The disk may be asleep, or the settings window \
+                           of the driver is open.";
+            banner(ui, theme::RED, Color32::WHITE, message, None);
+        }
+        if self.obs_wants && !self.busy() {
+            let words = "Recording starts 5 seconds after the last tick, or press RECORD now.";
+            let reason = self.disabled_reason().unwrap_or_else(|| words.to_owned());
+            let message = format!("OBS is recording, but this program is NOT. {reason}");
+            banner(ui, theme::RED, Color32::WHITE, &message, None);
+        } else if self.obs_records() && !self.busy() {
+            let message = "OBS is recording, but this program is not. Press RECORD if you want it to.";
+            banner(ui, theme::AMBER, Color32::BLACK, message, None);
+        }
+        if let Some(take) = &self.status.take
+            && !take.failed.is_empty()
+        {
+            let files: Vec<String> = take.failed.iter().take(3).map(|(file, why)| format!("{file} ({why})")).collect();
+            let message = format!("{} files are NOT being written: {}", take.failed.len(), files.join(", "));
+            banner(ui, theme::RED, Color32::WHITE, &message, None);
+        }
+        if self.on_battery {
+            let message = "The PC runs on its battery. Plug in the charger, or the recording ends when it is empty.";
+            banner(ui, theme::AMBER, Color32::BLACK, message, None);
+        }
+        if self.folder_is_in_a_cloud() && !self.busy() {
+            let message = "The folder for the recordings is copied to the internet (OneDrive). Choose another folder on \
+                           this PC, or the upload disturbs the recording and fills your account.";
+            banner(ui, theme::AMBER, Color32::BLACK, message, None);
+        }
+        let list = |channels: &[usize]| channels.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+        let silent = self.silent_channels();
+        if silent.iter().any(|n| !self.hidden_silent.contains(n)) {
+            let message = format!(
+                "Silent since the start: channel {}. Check Direct Out and the input source on the mixer.",
+                list(&silent)
+            );
+            if banner(ui, theme::AMBER, Color32::BLACK, &message, Some("Hide")) {
+                self.hidden_silent = silent;
+            }
+        }
+        let (quiet, all) = self.quiet_channels();
+        // One that came back is told again when it goes the next time.
+        self.hidden_quiet.retain(|n| quiet.contains(n));
+        if all {
+            let message = "NO SIGNAL ANY MORE on any channel. Check the mixer and the USB cable. A recalled scene can \
+                           switch off Direct Out.";
+            banner(ui, theme::RED, Color32::WHITE, message, None);
+        } else if quiet.iter().any(|n| !self.hidden_quiet.contains(n)) {
+            let message = format!(
+                "No signal any more: channel {}. Was a scene recalled? Check Direct Out on the mixer.",
+                list(&quiet)
+            );
+            if banner(ui, theme::AMBER, Color32::BLACK, &message, Some("Hide")) {
+                self.hidden_quiet = quiet;
+            }
+        }
+        if let Some(warning) = &self.status.warning
+            && self.hidden_warning.is_none()
+            && banner(ui, theme::AMBER, Color32::BLACK, warning, Some("Hide"))
+        {
+            let lost_frames = self.status.take.as_ref().map_or(0, |take| take.lost_frames);
+            self.hidden_warning = Some(Hidden { text: warning.clone(), at: (self.env.now)(), lost_frames });
+        }
+        for message in [&mut self.load_warning, &mut self.save_error, &mut self.problem] {
+            if let Some(words) = message
+                && banner(ui, theme::AMBER, Color32::BLACK, words, Some("Hide"))
+            {
+                *message = None;
+            }
+        }
+    }
+
+    fn health(&self, ui: &mut Ui) {
+        let rate = match &self.status.device {
+            DeviceState::Running(info) => info.sample_rate,
+            _ => 48_000,
+        };
+        let spec = TrackSpec { format: self.settings.format, bitrate: self.settings.bitrate, sample_rate: rate };
+        let tracks = self.status.take.as_ref().map_or_else(|| self.ticked(), |take| take.tracks);
+        let (disk, disk_colour) = match self.disk {
+            Some(free) => match text::seconds_left(free, tracks, spec) {
+                Some(left) => {
+                    let words = format!("Disk: room for {} ({} free)", text::span(left), text::gigabytes(free));
+                    (words, (left < 30 * 60).then_some(theme::BRIGHT_RED))
+                }
+                None => (format!("Disk: {} free", text::gigabytes(free)), None),
+            },
+            None => ("Disk: free space unknown".to_owned(), None),
+        };
+
+        let take = self.status.take.as_ref().or(self.status.last_take.as_ref().map(|last| &last.status));
+        let (lost_frames, gaps) = take.map_or((0, 0), |take| (take.lost_frames, take.gaps));
+        let device = match &self.status.device {
+            DeviceState::Closed => "Mixer: no driver is open".to_owned(),
+            DeviceState::Opening { driver } => format!("Mixer: opening {driver}"),
+            DeviceState::Running(info) => format!(
+                "Mixer: {}, {} inputs, {} Hz, buffer {}",
+                info.driver,
+                info.inputs.len(),
+                info.sample_rate,
+                info.buffer_frames
+            ),
+            DeviceState::Lost { driver, .. } => format!("Mixer: {driver} is LOST"),
+        };
+        let fill = self.status.ring_fill;
+
+        ui.horizontal_wrapped(|ui| {
+            part(ui, disk, disk_colour);
+            let lost = format!("Lost audio: {}", text::lost_audio(lost_frames, gaps, rate));
+            part(ui, lost, (lost_frames > 0).then_some(theme::AMBER));
+            let device_colour = matches!(self.status.device, DeviceState::Lost { .. }).then_some(theme::BRIGHT_RED);
+            part(ui, device, device_colour);
+            part(ui, format!("Buffer: {:.0}% full", fill * 100.0), (fill > 0.5).then_some(theme::BRIGHT_RED));
+            let last = match &self.status.last_take {
+                Some(last) => {
+                    let failed = last.status.failed.len();
+                    let failed = if failed > 0 { format!(", {failed} files with errors") } else { String::new() };
+                    format!("Last take: {}, {}{failed}", text::clock(last.status.elapsed), last.reason)
+                }
+                None => "Last take: none yet".to_owned(),
+            };
+            part(ui, last, None);
+            // Only problems get a colour here; the light in the settings shows the rest.
+            if self.link.is_some() {
+                let (words, colour) = self.obs_light();
+                part(ui, words, (colour == theme::BRIGHT_RED || colour == theme::AMBER).then_some(colour));
+            }
+        });
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.quitting {
+            Modal::new(Id::unique("finishing")).show(ctx, |ui| {
+                ui.heading("Finishing the files...");
+                ui.label("The program closes by itself. Do not switch off the PC.");
+            });
+        } else if self.ask_close {
+            let modal = Modal::new(Id::unique("close")).show(ctx, |ui| {
+                ui.heading("A recording is running");
+                ui.label("Stop the recording and close the program?");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Keep recording").clicked() {
+                        self.ask_close = false;
+                    }
+                    if ui.button("Stop and close").clicked() {
+                        self.ask_close = false;
+                        self.quitting = true;
+                        if self.busy() {
+                            self.user_stop();
+                        }
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.ask_close = false;
+            }
+        }
+        if self.about {
+            let modal = Modal::new(Id::unique("about")).show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.heading("ntj-tf5-multicoder");
+                ui.label(format!("Version {} ({})", env!("CARGO_PKG_VERSION"), env!("MULTICODER_COMMIT")));
+                ui.label("Records every input of the mixer to one file per channel. Licence: Apache-2.0.");
+                ui.label("This program uses LAME (https://lame.sourceforge.io), covered by the LGPL.");
+                ui.label("ASIO is a registered trademark of Steinberg Media Technologies GmbH.");
+                ui.label("Independent project, not affiliated with Yamaha or Steinberg.");
+                if ui.button("Close").clicked() {
+                    self.about = false;
+                }
+            });
+            if modal.should_close() {
+                self.about = false;
+            }
+        }
+    }
+}
+
+/// A coloured line across the window. True when its button was clicked.
+fn banner(ui: &mut Ui, fill: Color32, ink: Color32, message: &str, button: Option<&str>) -> bool {
+    let frame = Frame::new().fill(fill).inner_margin(8.0).corner_radius(4.0);
+    frame
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let clicked = button.is_some_and(|label| ui.button(label).clicked());
+                ui.add(egui::Label::new(RichText::new(message).size(19.0).strong().color(ink)).wrap());
+                clicked
+            })
+            .inner
+        })
+        .inner
+}
+
+fn part(ui: &mut Ui, words: String, colour: Option<Color32>) {
+    match colour {
+        Some(colour) => ui.label(RichText::new(words).strong().color(colour)),
+        None => ui.label(words),
+    };
+    ui.separator();
+}

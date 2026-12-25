@@ -35,6 +35,9 @@ by volunteers. **A lost or damaged recording is the worst failure**; every choic
 - The ring holds at least 10 seconds.
 - Lost audio is measured, not guessed: a jump in the driver's sample position, or a full ring, becomes `gap_before` of the next
   block. The engine writes silence of exactly that length to every track, so that the tracks stay aligned, and counts it.
+- The sample position is believed only while it is exact, and a jump counts from half a buffer on: a driver that counts in its
+  own way must never put silence into good audio. Many losses in a row are believed while they agree with the clock. A good count
+  that leaps in another way adds no silence, but is noted and shown.
 - Samples are `i32`, full scale, from the callback to the sink.
 
 ## Driver
@@ -43,10 +46,17 @@ by volunteers. **A lost or damaged recording is the worst failure**; every choic
   `Yamaha Steinberg USB`, then `Dante Virtual Soundcard`.
 - Never assume 34 channels, a sample type or a buffer size: ask. Use the preferred buffer size. The panel of the driver changes it.
 - Ask for 48000 Hz and read the rate back. Record at whatever rate the driver then reports (44100 and 48000; others are refused).
-- Create inputs only; if the driver refuses, add two silent outputs.
+- Create inputs only; if the driver refuses, or starts but never calls back, add two silent outputs.
+- A driver that is registered without a threading model is loaded through the class factory of its DLL: COM would create it on the
+  thread of the window and could not hand it over.
 - Reset request, rate change, or no callback for 2 s while running: finish the files, close, open again (with a pause that grows
   to 5 s), and go on in a new take folder. The user sees it.
-- Files must be safe before `Release()` is called: a driver may crash there when the cable was pulled.
+- A reset request in the first 5 s of a stream is ignored when rate, buffer size and channels are unchanged. Some drivers ask each
+  time they are started, and would be opened again for ever.
+- Files must be safe, and the lost device must be shown, before `stop`, `disposeBuffers` and `Release` are called: a driver may hang
+  or crash there when the cable was pulled. An exception in them is caught (`guard.c`), and the object is left behind.
+- The control thread shows a sign of life. After 10 s without one the window says that the recorder does not answer, and closing
+  the program does not wait for the driver once the files are finished.
 
 ## Takes and files
 
@@ -55,8 +65,12 @@ by volunteers. **A lost or damaged recording is the worst failure**; every choic
 - MP3: mono, constant bitrate, 192 kbps by default (128, 160, 192, 256, 320). All tracks have the same encoder delay, so they line up.
 - WAV: mono, 24 bit. The header is correct on disk every 2 seconds; above 4 GB it becomes RF64.
 - After a crash or power cut everything up to the last seconds plays. Data is flushed to the disk about every 10 s, not by the encoders.
-- One failed track does not stop the others. No start below 1 GB of free space; a take ends cleanly below 500 MB.
-- The PC does not go to sleep while recording.
+- One failed track does not stop the others. When all fail after the take had worked, the disk may be gone for a moment: the engine
+  tries again with a growing pause, in a new folder.
+- A disk that is stuck costs memory first (up to 256 MB, about 40 s), then the ring, then audio.
+- Files are open for others to read, not to delete or rename.
+- No start below 1 GB of free space; a take ends cleanly below 500 MB.
+- The PC and its screen do not go to sleep while recording. The window warns when the PC runs on its battery.
 
 ## OBS link
 
@@ -65,7 +79,7 @@ Off by default; the program never needs OBS. It is a client of obs-websocket 5 (
 | Event | Action |
 |---|---|
 | OBS starts recording | Start a take, unless one is running |
-| OBS stops recording | Stop the take **only if OBS started it** (or OBS was recording again during it) |
+| OBS stops recording | Stop the take **only if OBS started it** |
 | OBS pauses | Nothing; recording goes on |
 | Connection lost, OBS closed | Recording goes on; warn; reconnect with a growing pause |
 | Connected, and OBS is already recording | Start a take, unless the user stopped one during this OBS recording |
@@ -79,6 +93,10 @@ Record / Stop, elapsed time, state in words; a strip per input with meter, peak 
 **Untick all** with a count ("32 of 34 channels will be recorded"); settings; health line (time left on the disk, lost audio,
 device, OBS). Inputs 1 to 32 are ticked at first start. Ticks, names and settings are locked while recording and remembered.
 With nothing ticked, Record is disabled and says why. Closing while recording asks first.
+
+The state words come from the engine's status only, never from a guess: a take that waits for the mixer or the disk is
+`Status::waiting`, a recorder that hangs or died is `Status::health`. The window failing does not end a take: it is opened again. The
+test signal has a red line and is never remembered as the driver.
 
 ## Not in this version
 

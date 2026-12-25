@@ -5,6 +5,7 @@
 pub mod asio;
 pub mod capture;
 pub mod engine;
+pub mod free_space;
 pub mod names;
 pub mod obs;
 pub mod platform;
