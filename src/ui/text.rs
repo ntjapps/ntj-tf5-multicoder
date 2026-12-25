@@ -25,7 +25,7 @@ pub(super) fn gigabytes(bytes: u64) -> String {
 }
 
 /// How long `tracks` files can still grow on a disk with `free` bytes.
-pub(super) fn seconds_left(free: u64, tracks: usize, spec: TrackSpec) -> Option<u64> {
+pub(crate) fn seconds_left(free: u64, tracks: usize, spec: TrackSpec) -> Option<u64> {
     free.saturating_sub(DISK_RESERVE).checked_div(spec.bytes_per_second() * tracks as u64)
 }
 

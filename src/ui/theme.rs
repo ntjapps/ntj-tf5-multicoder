@@ -6,6 +6,8 @@ pub(super) const RED: Color32 = Color32::from_rgb(200, 36, 36);
 pub(super) const BRIGHT_RED: Color32 = Color32::from_rgb(255, 82, 82);
 pub(super) const AMBER: Color32 = Color32::from_rgb(255, 184, 28);
 pub(super) const GREEN: Color32 = Color32::from_rgb(64, 196, 96);
+/// Neither ready nor recording.
+pub(super) const BLUE: Color32 = Color32::from_rgb(96, 170, 255);
 pub(super) const GREY: Color32 = Color32::from_rgb(140, 140, 140);
 pub(super) const METER_BACK: Color32 = Color32::from_rgb(40, 40, 40);
 

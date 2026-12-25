@@ -2,12 +2,10 @@
 
 use std::time::{Duration, Instant};
 
+use crate::engine::{CLIP, SILENCE};
+
 /// Bottom of the meter, in dB below full scale.
 pub(super) const FLOOR: f32 = -60.0;
-/// The highest 24-bit sample is a little below 1.0.
-const CLIP: f32 = 0.999;
-/// -120 dBFS. A channel that the mixer does not send is all zeros; a connected input has noise above this.
-const SILENCE: f32 = 1e-6;
 const FALL_DB_PER_SECOND: f32 = 30.0;
 const HOLD: Duration = Duration::from_millis(1500);
 

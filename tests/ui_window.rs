@@ -10,9 +10,11 @@ use egui::accesskit::Toggled;
 use egui::{ViewportCommand, ViewportEvent, ViewportId, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use multicoder::alert::{Alerts, Facts, Parts};
 use multicoder::disk::Disk;
 use multicoder::engine::{
-    Command, DeviceState, Health, Meters, Origin, START_FAILED, Status, TakeStatus, TakeSummary, Writing,
+    CheckFolder, CheckStatus, CheckTake, Command, DeviceState, DiskState, DiskStatus, Health, Meters, Origin,
+    START_FAILED, Status, TakeStatus, TakeSummary, Writing,
 };
 use multicoder::obs::{ObsEvent, ObsState};
 use multicoder::settings::Settings;
@@ -32,9 +34,12 @@ struct World {
     drivers: Arc<Mutex<Vec<String>>>,
     on_battery: bool,
     disk: Arc<Mutex<Disk>>,
+    /// The disk of every folder that is called "copy".
+    second: Arc<Mutex<Disk>>,
     obs_events: Vec<ObsEvent>,
     /// Host of every link that was started.
     obs_starts: Vec<String>,
+    alerts: Alerts,
 }
 
 type Shared = Rc<RefCell<World>>;
@@ -85,20 +90,24 @@ fn world(inputs: usize) -> Shared {
         saved: Vec::new(),
         drivers: Arc::new(Mutex::new(vec![YAMAHA.to_owned(), DANTE.to_owned()])),
         on_battery: false,
-        disk: Arc::new(Mutex::new(Disk { free: Some(100 << 30), ..Disk::default() })),
+        disk: Arc::new(Mutex::new(Disk { free: Some(100 << 30), volume: Some(1), ..Disk::default() })),
+        second: Arc::new(Mutex::new(Disk { free: Some(50 << 30), volume: Some(2), ..Disk::default() })),
         obs_events: Vec::new(),
         obs_starts: Vec::new(),
+        alerts: Alerts::default(),
     }))
 }
 
 fn app(world: &Shared, settings: Settings, default_folder: Option<PathBuf>) -> App {
-    let disk = world.borrow().disk.clone();
+    let (disk, second) = (world.borrow().disk.clone(), world.borrow().second.clone());
     let drivers = world.borrow().drivers.clone();
     let [power, saved, obs, clock] = std::array::from_fn(|_| world.clone());
     let env = Env {
         list_drivers: Arc::new(move || drivers.lock().unwrap().clone()),
-        disk: Arc::new(move |_: &std::path::Path| *disk.lock().unwrap()),
-        on_battery: Box::new(move || power.borrow().on_battery),
+        disk: Arc::new(move |path: &std::path::Path| {
+            *if path.ends_with("copy") { &second } else { &disk }.lock().unwrap()
+        }),
+        on_battery: Box::new(move || Some(power.borrow().on_battery)),
         save: Box::new(move |settings: &Settings| {
             saved.borrow_mut().saved.push(settings.clone());
             Ok(())
@@ -108,6 +117,7 @@ fn app(world: &Shared, settings: Settings, default_folder: Option<PathBuf>) -> A
             Box::new(FakeObs(obs.clone()))
         }),
         now: Box::new(move || clock.borrow().now),
+        alerts: world.borrow().alerts.clone(),
         default_folder,
         cloud_folders: vec![PathBuf::from("/Home/OneDrive")],
     };
@@ -187,8 +197,13 @@ impl Window {
         {
             let mut world = self.world.borrow_mut();
             let status = world.status.take.take().expect("a take");
-            world.status.last_take =
-                Some(TakeSummary { status, reason: reason.to_owned(), expected, end_missing: false });
+            world.status.last_take = Some(TakeSummary {
+                status,
+                reason: reason.to_owned(),
+                expected,
+                end_missing: false,
+                unfinished: Vec::new(),
+            });
         }
         self.run();
     }
@@ -228,8 +243,10 @@ fn take_status(origin: Origin) -> TakeStatus {
         elapsed: Duration::from_secs(3723),
         tracks: 32,
         failed: Vec::new(),
+        nowhere: 0,
         lost_frames: 0,
         gaps: 0,
+        disks: Vec::new(),
     }
 }
 
@@ -480,6 +497,30 @@ fn closing_while_recording_asks_first() {
 
     window.world.borrow_mut().status.take = None;
     assert!(window.commands().contains(&ViewportCommand::Close));
+}
+
+#[test]
+fn files_that_may_be_unfinished_are_named_before_the_program_closes() {
+    for finished_after_all in [true, false] {
+        let mut window = Window::new(34);
+        window.take_begins(Origin::User);
+        window.close();
+        window.run();
+        window.click("Stop and close");
+        window.world.borrow_mut().status.take = None;
+        window.world.borrow_mut().status.unfinished = vec![PathBuf::from("copy/2026-12-25 09-00-12")];
+        window.run();
+        assert!(!window.commands().contains(&ViewportCommand::Close));
+        assert!(window.has("One disk does not answer") && window.has("2026-12-25 09-00-12"));
+        if finished_after_all {
+            window.world.borrow_mut().status.unfinished.clear();
+        } else {
+            window.harness.get_by_label("Close the program").click();
+            // It asks for its end with every picture from now on.
+            window.harness.run_steps(3);
+        }
+        assert!(window.commands().contains(&ViewportCommand::Close));
+    }
 }
 
 #[test]
@@ -826,6 +867,217 @@ fn a_full_or_missing_disk_is_never_ready_and_obs_starts_when_it_is_solved() {
     assert!(!window.disabled("RECORD"));
 }
 
+fn with_copy() -> Window {
+    Window::with(world(34), Settings { copy_folder: Some(PathBuf::from("copy")), ..Settings::default() })
+}
+
+fn set_second_disk(window: &mut Window, disk: Disk) {
+    *window.world.borrow().second.lock().unwrap() = disk;
+    let main = *window.world.borrow().disk.lock().unwrap();
+    set_disk(window, main);
+}
+
+#[test]
+fn the_safety_copy_is_off_until_another_folder_is_chosen_for_it() {
+    let mut window = Window::new(34);
+    assert!(window.has("Safety copy to a second disk") && window.disabled("Turn off"));
+    window.click("RECORD");
+    assert!(window.sent().iter().any(|c| matches!(c, Command::Start { config, .. } if config.copy.is_none())));
+
+    let mut window = Window::new(34);
+    window.click("Choose second folder");
+    assert_eq!(window.harness.state_mut().take_actions(), [Action::ChooseCopyFolder(None)]);
+    window.harness.state_mut().copy_folder_chosen(PathBuf::from("recordings"));
+    window.run();
+    assert!(window.has("The safety copy needs another folder"));
+    assert_eq!(window.harness.state().settings().copy_folder, None);
+    window.harness.state_mut().copy_folder_chosen(PathBuf::from("copy"));
+    window.harness.state_mut().folder_chosen(PathBuf::from("copy"));
+    window.pass(1.0);
+    assert!(window.has("it is the folder of the safety copy"));
+    let saved = window.world.borrow().saved.last().cloned().unwrap();
+    assert_eq!((saved.folder, saved.copy_folder), (None, Some(PathBuf::from("copy"))));
+    window.sent();
+    window.click("RECORD");
+    let sent = window.sent();
+    let [Command::Start { config, .. }] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!(config.copy, Some(PathBuf::from("copy")));
+
+    window.take_begins(Origin::User);
+    assert!(window.disabled("Choose second folder") && window.disabled("Turn off"));
+    window.harness.state_mut().copy_folder_chosen(PathBuf::from("elsewhere"));
+    assert_eq!(window.harness.state().settings().copy_folder, Some(PathBuf::from("copy")));
+    window.take_ends(true, "stopped");
+    window.click("Turn off");
+    assert_eq!(window.harness.state().settings().copy_folder, None);
+}
+
+#[test]
+fn the_settings_fit_in_their_place_with_a_safety_copy_too() {
+    // A line that is too long pushes everything in the settings out of their place.
+    let window = with_copy();
+    let last = window.harness.get_by_label("About").rect();
+    assert!(last.right() <= 1280.0 - 8.0, "{last:?}");
+}
+
+#[test]
+fn a_safety_copy_that_protects_from_nothing_is_pointed_out() {
+    let mut window = with_copy();
+    set_second_disk(&mut window, Disk { free: Some(50 << 30), volume: Some(2), ..Disk::default() });
+    assert!(!window.has("on the same disk"));
+    set_second_disk(&mut window, Disk { free: Some(50 << 30), volume: Some(1), ..Disk::default() });
+    assert!(window.has("Both folders are on the same disk.") && !window.disabled("RECORD"));
+
+    // Written into the settings file by hand.
+    let same = Settings { copy_folder: Some(PathBuf::from("recordings")), ..Settings::default() };
+    let mut window = Window::with(world(34), same);
+    assert!(window.has("NO safety copy is made"));
+    window.sent();
+    window.click("RECORD");
+    assert!(window.sent().iter().any(|c| matches!(c, Command::Start { config, .. } if config.copy.is_none())));
+}
+
+#[test]
+fn one_disk_is_enough_to_record_but_is_not_called_ready() {
+    let mut window = with_copy();
+    let fine = Disk { free: Some(50 << 30), ..Disk::default() };
+    let full = Disk { free: Some(800_000_000), ..Disk::default() };
+    let missing = Disk { unusable: true, ..Disk::default() };
+    set_second_disk(&mut window, fine);
+    assert!(window.harness.query_by_label("READY").is_some());
+    assert!(window.has("(50.0 GB free)"), "the smaller one counts");
+    set_second_disk(&mut window, full);
+    assert!(window.has("There would be no safety copy. Its folder: The disk is full"));
+    set_second_disk(&mut window, missing);
+    assert!(window.has("READY, BUT ONLY ONE DISK") && window.has("(100.0 GB free)"));
+    assert!(window.harness.query_by_label("READY").is_none() && !window.disabled("RECORD"));
+    set_disk(&mut window, missing);
+    assert!(window.has("NOT READY") && window.disabled("RECORD"));
+    set_second_disk(&mut window, fine);
+    assert!(window.has("Only the safety copy would be written.") && !window.disabled("RECORD"));
+
+    // The folder of the last take is on a disk that still does not answer.
+    set_disk(&mut window, fine);
+    assert!(window.harness.query_by_label("READY").is_some());
+    window.world.borrow_mut().status.unfinished = vec![PathBuf::from("copy/2026-12-25 09-00-12")];
+    window.run();
+    assert!(window.has("may be unfinished") && window.has("Its disk does not answer."));
+    assert!(window.harness.query_by_label("READY").is_none());
+}
+
+#[test]
+fn the_window_says_which_disk_is_recorded_to() {
+    let mut window = with_copy();
+    let disk = |copy: bool, state: DiskState, whole: bool| DiskStatus {
+        copy,
+        folder: Some(PathBuf::from(if copy { "copy/second" } else { "recordings/first" })),
+        state,
+        whole,
+        volume: Some(u64::from(copy)),
+    };
+    let down = || DiskState::Down { reason: "every file failed".to_owned() };
+    let mut show = |main: DiskStatus, copy: DiskStatus| {
+        window.world.borrow_mut().status.take =
+            Some(TakeStatus { disks: vec![main, copy], ..take_status(Origin::User) });
+        window.run();
+        assert!(window.harness.query_by_label("RECORDING").is_some());
+        ["32 files in \"first\" and in the safety copy", "ONLY ONE DISK IS LEFT", "in the SAFETY COPY only", "is slow"]
+            .map(|part| window.has(part))
+    };
+    use DiskState::{Behind, Writing};
+    assert_eq!(show(disk(false, Writing, true), disk(true, Writing, true)), [true, false, false, false]);
+    assert_eq!(show(disk(false, Writing, true), disk(true, Behind, true)), [true, false, false, true]);
+    assert_eq!(show(disk(false, Writing, true), disk(true, down(), false)), [false, true, false, false]);
+    assert_eq!(show(disk(false, down(), false), disk(true, Writing, true)), [false, true, true, false]);
+    assert!(window.has("Nothing is written to the main folder: every file failed."));
+    assert!(window.has("32 files in \"second\""));
+    window.world.borrow_mut().status.take = Some(TakeStatus {
+        disks: vec![disk(false, Writing, false), disk(true, Writing, true)],
+        ..take_status(Origin::User)
+    });
+    window.run();
+    assert!(window.has("The main folder is not complete: use the safety copy."));
+    window.take_ends(true, "stopped");
+    let words = "The files are finished. The main folder is not complete: use the safety copy.";
+    assert!(window.has(words));
+    // A disk that is still away does not hide it.
+    set_second_disk(&mut window, Disk { unusable: true, ..Disk::default() });
+    assert!(
+        window.has("READY, BUT ONLY ONE DISK") && window.has(words) && window.has("There would be no safety copy.")
+    );
+    window.world.borrow_mut().status.device = DeviceState::Closed;
+    window.run();
+    assert!(window.has("NOT READY") && window.has(words) && window.has("No driver is running."));
+
+    // The take is over, whatever the disk does.
+    window.world.borrow_mut().status = Status { device: running(34), finishing: true, ..Status::default() };
+    window.world.borrow_mut().status.take = Some(TakeStatus {
+        disks: vec![disk(false, Behind, true), disk(true, down(), false)],
+        ..take_status(Origin::User)
+    });
+    window.run();
+    assert!(window.has("The recording is not complete in the safety copy") && window.has("Main folder: disk is slow"));
+    assert!(!window.has("The program keeps trying"));
+}
+
+#[test]
+fn the_time_left_counts_both_folders_on_one_disk() {
+    let mut window = with_copy();
+    let hours = |window: &Window, hours: u64| window.has(&format!("Disk: room for {hours} h"));
+    let copy = |volume| Disk { free: Some(100 << 30), volume, ..Disk::default() };
+    let disk = |copy: bool, volume| {
+        let folder = Some(PathBuf::from("one"));
+        DiskStatus { copy, folder, state: DiskState::Writing, whole: true, volume }
+    };
+    // 32 files of 24 000 bytes per second.
+    for (volume, expected) in [(Some(2), 38), (Some(1), 19), (None, 19)] {
+        set_second_disk(&mut window, copy(volume));
+        assert!(hours(&window, expected), "{volume:?}");
+        window.world.borrow_mut().status.disk_free = Some(100 << 30);
+        window.world.borrow_mut().status.take =
+            Some(TakeStatus { disks: vec![disk(false, Some(1)), disk(true, volume)], ..take_status(Origin::User) });
+        window.run();
+        assert!(hours(&window, expected), "{volume:?} while recording");
+        window.take_ends(true, "stopped");
+    }
+}
+
+#[test]
+fn the_state_words_leave_the_clock_free_in_the_smallest_window() {
+    let world = world(34);
+    let settings = Settings { copy_folder: Some(PathBuf::from("copy")), ..Settings::default() };
+    let app = app(&world, settings, Some(PathBuf::from("recordings")));
+    let mut window = Window::build(world, app, 1000.0, 600.0);
+    let fits = |window: &Window, word: &str, clock: &str| {
+        let (word, clock) = (window.harness.get_by_label(word).rect(), window.harness.get_by_label(clock).rect());
+        assert!(word.right() <= clock.left() && clock.right() <= 1000.0, "{word:?} {clock:?}");
+    };
+    set_second_disk(&mut window, Disk { unusable: true, ..Disk::default() });
+    fits(&window, "READY, BUT ONLY ONE DISK", "00:00:00");
+    window.take_begins(Origin::User);
+    window.world.borrow_mut().status.writing = Writing::Stalled;
+    window.run();
+    fits(&window, "THE DISK DOES NOT ANSWER", "01:02:03");
+    window.world.borrow_mut().status.health = Health::Silent;
+    window.run();
+    fits(&window, "THE RECORDER DOES NOT ANSWER", "01:02:03");
+    window.world.borrow_mut().status = Status { device: running(34), waiting: Some(Origin::User), ..Status::default() };
+    window.run();
+    fits(&window, "NOT RECORDING, TRYING AGAIN", "00:00:00");
+}
+
+#[test]
+fn a_window_without_room_for_the_state_words_does_not_fail() {
+    // A screen with large scaling is narrower than the smallest window, and a system need not keep to that size.
+    for (width, height) in [(683.0, 384.0), (300.0, 200.0), (1.0, 1.0)] {
+        let world = world(34);
+        let app = app(&world, Settings::default(), Some(PathBuf::from("recordings")));
+        let mut window = Window::build(world, app, width, height);
+        window.take_begins(Origin::User);
+        assert!(window.has("RECORDING"), "{width} x {height}");
+    }
+}
+
 #[test]
 fn a_disk_that_cannot_hold_long_wav_files_is_pointed_out() {
     let settings = Settings { format: Format::Wav, ..Settings::default() };
@@ -968,4 +1220,330 @@ fn up_to_128_inputs_get_a_strip() {
         assert!(window.has("128 of 128 channels will be recorded"));
         assert_eq!(window.harness.state().settings().channels[127].name, "CH 128");
     }
+}
+
+/// The engine runs a check, with so much of it done.
+fn check_runs(window: &mut Window, seconds: u64, finishing: bool) {
+    let length = Duration::from_secs(60);
+    window.world.borrow_mut().status.check =
+        Some(CheckStatus { length, elapsed: Duration::from_secs(seconds), finishing });
+    window.run();
+}
+
+/// The check that the window asked for is over; its only track is in `folder`.
+fn check_ends(window: &mut Window, folder: &std::path::Path) {
+    let [Command::Check { config, length }] = &window.sent()[..] else { panic!("no check was asked for") };
+    let frames = 60 * 48_000;
+    let place = folder.join("Check 2026-12-25 09-00-12");
+    std::fs::create_dir_all(&place).unwrap();
+    let spec = multicoder::sink::TrackSpec { format: Format::Wav, bitrate: 192, sample_rate: 48_000 };
+    let mut sink = multicoder::sink::create(&place.join("01 CH 01.wav"), spec).unwrap();
+    sink.write(&vec![0; frames]).unwrap();
+    sink.finish().unwrap();
+    let took = CheckTake {
+        config: config.clone(),
+        length: *length,
+        driver: Some(YAMAHA.to_owned()),
+        no_audio: None,
+        not_written: None,
+        sample_rate: 48_000,
+        real_rate: None,
+        delivered: frames as u64,
+        took: *length,
+        lost: 0,
+        stumbled: false,
+        peaks: vec![Some(0.5)],
+        frames: frames as u64,
+        folders: vec![CheckFolder {
+            copy: false,
+            folder: Some(place),
+            files: vec!["01 CH 01.wav".to_owned()],
+            frames: frames as u64,
+            whole: true,
+            down: None,
+            failed: Vec::new(),
+            behind: Duration::ZERO,
+            finishing: Some(Duration::ZERO),
+        }],
+        awake: Some(true),
+        warnings: Vec::new(),
+    };
+    window.world.borrow_mut().status.check = None;
+    window.world.borrow_mut().status.last_check = Some(Arc::new(took));
+}
+
+fn wait_for(window: &mut Window, part: &str) {
+    for _ in 0..1000 {
+        window.run();
+        if window.has(part) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{part:?} is not shown");
+}
+
+/// Only channel 1 is ticked, as WAV.
+fn with_one_channel() -> Window {
+    let mut settings = Settings { format: Format::Wav, ..Settings::default() };
+    settings.channels.iter_mut().skip(1).for_each(|channel| channel.ticked = false);
+    let mut window = Window::with(world(34), settings);
+    window.sent();
+    window
+}
+
+#[test]
+fn a_check_is_never_called_a_recording_and_leaves_record_free() {
+    let mut window = with_one_channel();
+    window.click("Check (1 minute)");
+    let sent = window.sent();
+    let [Command::Check { config, length }] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!((config.tracks.len(), *length), (1, Duration::from_secs(60)));
+
+    check_runs(&mut window, 0, false);
+    window.click("End the check");
+    assert!(window.sent().is_empty(), "the second click of a double click does not end it");
+    window.pass(1.0);
+    check_runs(&mut window, 17, false);
+    assert!(window.harness.query_by_label("CHECKING").is_some());
+    assert!(window.has("43 s left") && window.has("Have every microphone used once now."));
+    for word in ["RECORDING", "READY", "STOP", "Check (1 minute)"] {
+        assert!(window.harness.query_by_label(word).is_none(), "{word}");
+    }
+    assert!(window.has("Locked during the check."));
+    for label in ["Tick all", "01", "Choose folder", "Driver settings", "Follow OBS recording"] {
+        assert!(window.disabled(label), "{label}");
+    }
+    window.harness.state_mut().folder_chosen(PathBuf::from("elsewhere"));
+    window.harness.state_mut().select_driver(DANTE.to_owned());
+    assert!(window.sent().is_empty() && window.harness.state().settings().folder.is_none());
+    check_runs(&mut window, 60, true);
+    assert!(window.harness.query_by_label("CHECKING").is_some() && window.has("Reading the files back."));
+
+    window.click("End the check");
+    assert_eq!(window.stops(), [Origin::User]);
+    check_runs(&mut window, 17, false);
+    assert!(!window.close().contains(&ViewportCommand::CancelClose), "it closes without a question");
+
+    let lost = DeviceState::Lost { driver: YAMAHA.to_owned(), reason: "the cable is out".to_owned() };
+    window.world.borrow_mut().status.device = lost;
+    window.run();
+    assert!(window.harness.query_by_label("NOT READY").is_some());
+}
+
+#[test]
+fn record_and_obs_start_a_take_during_a_check() {
+    let mut window = Window::with(world(34), with_obs());
+    window.sent();
+    check_runs(&mut window, 17, false);
+    window.click("RECORD");
+    assert_eq!(window.starts(), [Origin::User]);
+    assert!(!window.has("CHECKING"));
+
+    let mut window = Window::with(world(34), with_obs());
+    window.sent();
+    check_runs(&mut window, 60, true);
+    window.obs(ObsEvent::RecordingStarted);
+    assert_eq!(window.starts(), [Origin::Obs]);
+}
+
+#[test]
+fn a_good_report_shows_its_age_until_it_is_closed() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = with_one_channel();
+    window.click("Check (1 minute)");
+    check_ends(&mut window, folder.path());
+    wait_for(&mut window, "ALL GOOD");
+    assert!(window.harness.query_by_label("READY").is_some());
+    assert!(window.has("Checked just now.") && !window.has("The files of the check"));
+    assert_eq!(folder.path().read_dir().unwrap().count(), 0, "its files are deleted");
+    window.pass(25.0 * 60.0);
+    assert!(window.has("ALL GOOD") && window.has("Checked 25 minutes ago."));
+    assert!(!window.has("The settings have changed"));
+    window.click("02");
+    assert!(window.has("The settings have changed since then: check again."));
+    window.click("02");
+    assert!(!window.has("The settings have changed"));
+    window.harness.state_mut().select_driver(DANTE.to_owned());
+    window.run();
+    assert!(window.has("The settings have changed since then: check again."), "that was another device");
+    window.click("Close the report");
+    assert!(!window.has("ALL GOOD"));
+}
+
+#[test]
+fn a_report_with_a_fault_says_what_to_do_and_goes_when_a_take_starts() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = with_one_channel();
+    window.world.borrow_mut().on_battery = true;
+    window.click("Check (1 minute)");
+    check_ends(&mut window, folder.path());
+    wait_for(&mut window, "LOOK AT THIS");
+    assert!(window.has("The computer runs on its battery. Plug in the charger.") && !window.has("ALL GOOD"));
+    assert!(window.has("The files of the check are in") && window.has("Check 2026-12-25 09-00-12"));
+    assert!(folder.path().join("Check 2026-12-25 09-00-12/01 CH 01.wav").exists());
+    window.click("RECORD");
+    assert!(!window.has("LOOK AT THIS"));
+    window.take_begins(Origin::User);
+    window.take_ends(true, "stopped");
+    assert!(!window.has("LOOK AT THIS"));
+}
+
+#[test]
+fn a_take_that_was_asked_for_meanwhile_gives_up_the_report_and_its_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut window = with_one_channel();
+    window.world.borrow_mut().on_battery = true;
+    window.click("Check (1 minute)");
+    check_ends(&mut window, folder.path());
+    window.world.borrow_mut().status.take = Some(take_status(Origin::Obs));
+    window.run();
+    assert!(window.has("RECORDING"));
+    for _ in 0..1000 {
+        if folder.path().read_dir().unwrap().count() == 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(folder.path().read_dir().unwrap().count(), 0);
+    window.world.borrow_mut().status.take = None;
+    window.run();
+    assert!(!window.has("LOOK AT THIS"));
+}
+
+#[test]
+fn a_report_fits_beside_record_and_the_strips_in_a_small_window() {
+    let folder = tempfile::tempdir().unwrap();
+    let world = world(34);
+    world.borrow_mut().on_battery = true;
+    let mut settings = Settings { format: Format::Wav, ..Settings::default() };
+    settings.channels.iter_mut().skip(1).for_each(|channel| channel.ticked = false);
+    let app = app(&world, settings, Some(PathBuf::from("recordings")));
+    let mut window = Window::build(world, app, 1000.0, 600.0);
+    window.sent();
+    window.click("Check (1 minute)");
+    check_ends(&mut window, folder.path());
+    wait_for(&mut window, "LOOK AT THIS");
+    for label in ["RECORD", "Close the report", "Tick all", "01"] {
+        let place = window.harness.get_by_label(label).rect();
+        assert!(place.min.x >= 0.0 && place.max.x <= 1000.0 && place.max.y <= 600.0, "{label}: {place:?}");
+    }
+}
+
+fn alert_facts(window: &Window) -> Facts {
+    window.world.borrow().alerts.facts()
+}
+
+#[test]
+fn the_alerts_learn_what_only_the_window_knows() {
+    let mut settings = with_obs();
+    settings.channels[2..].iter_mut().for_each(|channel| channel.ticked = false);
+    let mut window = Window::with(world(34), settings);
+    let idle = Facts { bitrate: 192, ..Facts::default() };
+    assert_eq!(alert_facts(&window), idle);
+
+    set_disk(&mut window, Disk { unusable: true, ..Disk::default() });
+    window.obs(ObsEvent::RecordingStarted);
+    assert_eq!(alert_facts(&window), Facts { obs_alone: true, ..idle.clone() });
+    // The user wants it so.
+    window.obs(ObsEvent::RecordingStopped);
+    assert_eq!(alert_facts(&window), idle);
+    set_disk(&mut window, Disk { free: Some(100 << 30), ..Disk::default() });
+    window.click("RECORD");
+    assert_eq!(alert_facts(&window), Facts { starting: true, ..idle.clone() });
+
+    window.take_begins(Origin::User);
+    assert_eq!(alert_facts(&window), idle);
+    window.pass(11.0);
+    assert_eq!(alert_facts(&window), Facts { no_signal: true, ..idle.clone() }, "nothing since the start");
+    window.click("Hide");
+    assert_eq!(alert_facts(&window), idle, "the user knows it");
+    window.world.borrow_mut().status.take.as_mut().unwrap().folder = PathBuf::from("the next take");
+    window.run();
+    window.pass(11.0);
+    assert!(alert_facts(&window).no_signal);
+    let meters = window.world.borrow().meters.clone();
+    meters.raise(1, 0.1);
+    window.run();
+    assert_eq!(alert_facts(&window), idle, "one channel has a signal");
+    meters.raise(0, 0.1);
+    meters.raise(1, 0.1);
+    window.run();
+    for _ in 0..7 {
+        meters.raise(1, 0.1);
+        window.pass(5.0);
+    }
+    assert_eq!(alert_facts(&window), Facts { quiet: true, ..idle.clone() });
+    window.pass(9.0);
+    assert!(alert_facts(&window).no_signal);
+    meters.raise(1, 0.1);
+    window.run();
+    window.click("Hide");
+    assert_eq!(alert_facts(&window), idle, "the user knows it");
+
+    // It comes back and goes again while the window is minimised, when only `logic` runs.
+    let Window { harness, world } = &mut window;
+    let ctx = harness.ctx.clone();
+    for (signal, seconds) in [(true, 0), (false, 40)] {
+        for _ in 0..=seconds {
+            world.borrow_mut().now += Duration::from_secs(1);
+            meters.raise(0, if signal { 0.1 } else { 0.0 });
+            meters.raise(1, 0.1);
+            harness.state_mut().logic(&ctx);
+        }
+    }
+    assert_eq!(alert_facts(&window), Facts { quiet: true, ..idle });
+}
+
+#[test]
+fn an_alarm_flashes_the_icon_and_the_tone_can_be_silenced() {
+    let mut settings = Settings::default();
+    settings.alerts.sound = true;
+    let mut window = Window::with(world(34), settings);
+    window.take_begins(Origin::User);
+    window.world.borrow_mut().status.writing = Writing::Losing;
+    let status = window.world.borrow().status.clone();
+    let alerts = window.world.borrow().alerts.clone();
+    let parts = Parts {
+        on_battery: Box::new(|| false),
+        show: Box::new(|_| Ok(())),
+        play: Box::new(|_, _| Err("no sound here".to_owned())),
+        ..Parts::default()
+    };
+    alerts.start(move || Some(status.clone()), parts);
+
+    let critical = ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical);
+    let patience = Instant::now() + Duration::from_secs(30);
+    let mut flashed = 0;
+    while flashed == 0 || !window.has("The alarm tone is on.") {
+        assert!(Instant::now() < patience);
+        flashed += window.commands().iter().filter(|command| **command == critical).count();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    window.click("SILENCE");
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(20));
+        flashed += window.commands().iter().filter(|command| **command == critical).count();
+        assert!(!window.has("The alarm tone is on."), "the trouble lasts, but the user knows it");
+    }
+    assert_eq!(flashed, 1);
+}
+
+#[test]
+fn the_ways_of_the_alerts_are_switched_and_saved_also_while_recording() {
+    let world = world(34);
+    let app = app(&world, Settings::default(), Some(PathBuf::from("recordings")));
+    let mut window = Window::build(world, app, 1280.0, 1300.0);
+    window.take_begins(Origin::User);
+    assert!(window.has("Everybody hears it if the sound of this computer"));
+    window.click("Message on screen");
+    window.click("Alarm tone");
+    window.click("Message to a phone");
+    assert!(window.has("Enter an address such as"));
+    window.click("Make a new address");
+    assert!(!window.has("Enter an address such as") && window.has("Whoever knows the address can read the alerts."));
+    window.pass(1.0);
+    let saved = window.world.borrow().saved.last().unwrap().alerts.clone();
+    assert!(!saved.system && saved.sound && saved.phone);
+    assert!(saved.address.starts_with("https://ntfy.sh/tf5-"));
 }

@@ -27,7 +27,7 @@ impl Recorder {
         recorder.engine.send(Command::Open { driver: DRIVER.into() });
         recorder.wait("device", |s| matches!(s.device, DeviceState::Running(_)));
         let tracks = (0..CHANNELS).map(|input| Track { input, name: String::new() }).collect();
-        let config = TakeConfig { folder: recorder.folder.path().to_owned(), tracks, format, bitrate: 192 };
+        let config = TakeConfig { folder: recorder.folder.path().to_owned(), copy: None, tracks, format, bitrate: 192 };
         recorder.engine.send(Command::Start { config, origin: Origin::User });
         recorder.wait("take", |s| s.take.is_some());
         recorder

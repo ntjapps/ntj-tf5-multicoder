@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::Meters;
-use super::take::{TakeShared, Work};
+use super::destination::Progress;
+use super::queue::{Outlets, Work};
 use crate::capture::{BlockHeader, CaptureReader};
 
 /// No real gap is longer than this; a driver that reports one must not fill the disk with silence.
@@ -25,8 +26,14 @@ pub(super) enum PumpCmd {
 
 /// The pump's end of a take. Dropping it tells the encoders to finish their files.
 pub(super) struct Feed {
-    pub encoders: Vec<SyncSender<Work>>,
-    pub take: Arc<TakeShared>,
+    pub outlets: Arc<Outlets>,
+    pub take: Arc<Progress>,
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.outlets.close();
+    }
 }
 
 pub(super) fn run(
@@ -52,7 +59,11 @@ pub(super) fn run(
         let header = reader.pop_into(&mut block);
         loop {
             match commands.try_recv() {
-                Ok(PumpCmd::Start(feed)) => writer = Some(Writer::new(feed, channels, sample_rate, told)),
+                Ok(PumpCmd::Start(feed)) => {
+                    writer = Some(Writer::new(feed, channels, sample_rate, told));
+                    // That was about a check, which the take does not wait for.
+                    stop_at = None;
+                }
                 Ok(PumpCmd::Stop { until, lost }) => (stop_at, lost_at_stop) = (Some(until), lost),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -81,6 +92,7 @@ pub(super) fn run(
                 writer.flush();
                 let missing = lost_at_stop.saturating_sub(writer.told);
                 if missing > 0 {
+                    writer.feed.outlets.cut_off(missing);
                     writer.feed.take.cut_off(missing);
                 }
             }
@@ -120,11 +132,14 @@ fn measure(block: &[i32], peaks: &mut [u32], meters: &Meters) {
 struct Writer {
     feed: Feed,
     sample_rate: u32,
+    channels: usize,
     chunk: Vec<i32>,
     /// Samples in 100 ms.
     full: usize,
     waiting_since: Instant,
     first: bool,
+    /// Frames that were handed on: the place of the next chunk in the take.
+    sent: u64,
     /// Lost frames of the stream up to the last block of the take.
     told: u64,
 }
@@ -132,16 +147,17 @@ struct Writer {
 impl Writer {
     fn new(feed: Feed, channels: usize, sample_rate: u32, told: u64) -> Self {
         let full = sample_rate as usize / 10 * channels;
-        Self { feed, sample_rate, chunk: Vec::new(), full, waiting_since: Instant::now(), first: true, told }
+        let waiting_since = Instant::now();
+        Self { feed, sample_rate, channels, chunk: Vec::new(), full, waiting_since, first: true, sent: 0, told }
     }
 
     fn add(&mut self, header: BlockHeader, samples: &[i32]) {
         // What was lost before the first block was lost before the take.
         if header.gap_before > 0 && !self.first {
             self.flush();
-            let frames = header.gap_before.min(u64::from(self.sample_rate) * MAX_GAP_SECONDS);
-            self.feed.take.gap(header.gap_before, frames);
-            self.send(&Work::Silence(frames));
+            let written = header.gap_before.min(u64::from(self.sample_rate) * MAX_GAP_SECONDS);
+            self.feed.take.gap(written);
+            self.send(&Work::Silence { reported: header.gap_before, written }, written);
         }
         self.first = false;
         if self.chunk.is_empty() {
@@ -161,14 +177,15 @@ impl Writer {
             return;
         }
         let chunk = std::mem::take(&mut self.chunk);
-        self.send(&Work::Audio(Arc::new(chunk)));
+        let frames = (chunk.len() / self.channels) as u64;
+        self.send(&Work::Audio(Arc::new(chunk)), frames);
     }
 
-    /// Waits while an encoder's queue is full: a slow disk fills the ring.
-    fn send(&self, work: &Work) {
-        for encoder in &self.feed.encoders {
-            // An encoder that is gone is noticed by the control thread.
-            let _ = encoder.send(work.clone());
+    /// Waits while no folder has room: a slow disk fills the ring. The control thread may add a folder meanwhile.
+    fn send(&mut self, work: &Work, frames: u64) {
+        while !self.feed.outlets.send(work, self.sent, frames) {
+            thread::sleep(Duration::from_millis(2));
         }
+        self.sent += frames;
     }
 }

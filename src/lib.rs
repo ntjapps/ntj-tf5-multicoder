@@ -1,11 +1,13 @@
 //! Records every input of an ASIO device (made for the Yamaha TF5) to one file per channel.
 //! The design and its reasons are in `docs/design.md`.
 
+pub mod alert;
 #[cfg(target_os = "linux")]
 pub mod alsa_input;
 #[cfg(windows)]
 pub mod asio;
 pub mod capture;
+pub mod check;
 // The arithmetic in it is tested on every system.
 #[cfg(any(target_os = "macos", test))]
 pub mod coreaudio;

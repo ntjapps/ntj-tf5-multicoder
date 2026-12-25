@@ -10,11 +10,12 @@ use super::{Action, App, theme};
 
 impl App {
     pub(super) fn settings_panel(&mut self, ui: &mut Ui) {
-        let locked = self.busy();
+        let locked = self.locked();
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.heading("Settings");
             if locked {
-                ui.label(RichText::new("Locked while recording.").color(theme::AMBER));
+                let words = if self.busy() { "Locked while recording." } else { "Locked during the check." };
+                ui.label(RichText::new(words).color(theme::AMBER));
             }
             ui.add_enabled_ui(!locked, |ui| {
                 self.mixer_settings(ui);
@@ -23,12 +24,17 @@ impl App {
                 ui.separator();
                 self.obs_settings(ui);
             });
-            // Looking at the folder and at the texts is harmless at any time.
+            // Looking at the folder and at the texts is harmless at any time, and so are the alerts.
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let folder = self.folder();
                 if ui.add_enabled(folder.is_some(), Button::new("Open folder")).clicked()
                     && let Some(folder) = folder
+                {
+                    self.actions.push(Action::OpenFolder(folder));
+                }
+                if let Some(folder) = self.copy_folder()
+                    && ui.button("Open safety copy").clicked()
                 {
                     self.actions.push(Action::OpenFolder(folder));
                 }
@@ -36,6 +42,8 @@ impl App {
                     self.about = true;
                 }
             });
+            ui.separator();
+            self.alert_settings(ui);
         });
     }
 
@@ -101,7 +109,7 @@ impl App {
                 response.response.labelled_by(label.id);
             });
         });
-        if self.busy() {
+        if self.locked() {
             // A list that was open when a recording started can still be clicked.
             (self.settings.format, self.settings.bitrate) = before;
         } else if before != (self.settings.format, self.settings.bitrate) {
@@ -117,6 +125,37 @@ impl App {
         if ui.button("Choose folder").clicked() {
             self.actions.push(Action::ChooseFolder(folder));
         }
+
+        ui.add_space(6.0);
+        ui.label("Safety copy to a second disk");
+        match self.settings.copy_folder.clone() {
+            Some(copy) => {
+                ui.add(egui::Label::new(copy.display().to_string()).wrap());
+                let warning = if self.copy_folder().is_none() {
+                    Some("This is the folder of the recordings: NO safety copy is made. Choose another one.")
+                } else if self.copy_on_the_same_disk() {
+                    Some("Both folders are on the same disk. When it fails, both are lost. Choose another disk.")
+                } else {
+                    None
+                };
+                if let Some(warning) = warning {
+                    ui.add(egui::Label::new(RichText::new(warning).color(theme::AMBER)).wrap());
+                }
+            }
+            None => {
+                ui.label("off");
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Choose second folder").clicked() {
+                self.actions.push(Action::ChooseCopyFolder(self.settings.copy_folder.clone()));
+            }
+            let on = self.settings.copy_folder.is_some();
+            if ui.add_enabled(on, Button::new("Turn off")).clicked() && !self.locked() {
+                self.settings.copy_folder = None;
+                self.changed();
+            }
+        });
     }
 
     fn obs_settings(&mut self, ui: &mut Ui) {

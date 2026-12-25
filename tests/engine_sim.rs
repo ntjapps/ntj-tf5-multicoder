@@ -2,6 +2,7 @@
 
 mod engine_support;
 
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -27,11 +28,11 @@ fn the_test_signal_records_34_different_tracks_in_real_time() {
     let journal = Journal::default();
     let disk = Disk::new(&journal);
     let for_create = disk.clone();
-    let create = Box::new(move |path: &std::path::Path, spec| for_create.create(path, spec));
+    let create = Arc::new(move |path: &std::path::Path, spec| for_create.create(path, spec));
     let engine = Engine::spawn_with(Parts { create, ..Parts::default() });
     let out = tempfile::tempdir().unwrap();
     let tracks = (0..34).map(|input| Track { input, name: String::new() }).collect();
-    let config = TakeConfig { folder: out.path().to_owned(), tracks, format: Format::Wav, bitrate: 192 };
+    let config = TakeConfig { folder: out.path().to_owned(), copy: None, tracks, format: Format::Wav, bitrate: 192 };
 
     engine.send(Command::Open { driver: TEST_SIGNAL.into() });
     engine.send(Command::Start { config, origin: Origin::User });

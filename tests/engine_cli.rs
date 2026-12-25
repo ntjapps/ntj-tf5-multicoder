@@ -36,6 +36,53 @@ fn record_fails_with_the_reason_when_the_driver_cannot_be_opened() {
     assert!(!folder.exists());
 }
 
+#[test]
+fn a_safety_copy_is_the_same_and_the_same_folder_is_refused() {
+    let out = tempfile::tempdir().unwrap();
+    let [main, copy] = ["takes", "copy"].map(|name| out.path().join(name));
+    let record = |copy: &std::path::Path| {
+        let folders = [main.to_str().unwrap(), copy.to_str().unwrap()];
+        run(&[
+            "record",
+            "--driver",
+            "Test signal (no mixer)",
+            "--channels",
+            "1-2",
+            "--seconds",
+            "1",
+            "--out",
+            folders[0],
+            "--copy",
+            folders[1],
+        ])
+    };
+    let (output, text) = record(&main);
+    assert!(!output.status.success() && text.contains("needs another folder"), "{text}");
+    assert!(!main.exists());
+    let (output, text) = record(&copy);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("both folders are on the same disk"), "{text}");
+    let files = [&main, &copy].map(|folder| {
+        let take = folder.read_dir().unwrap().next().unwrap().unwrap().path();
+        std::fs::read(take.join("02 CH 02.mp3")).unwrap()
+    });
+    assert!(files[0] == files[1] && files[0].len() > 10_000, "{}", files[0].len());
+}
+
+#[test]
+fn a_check_reports_every_point_and_fails_unless_all_is_good() {
+    let out = tempfile::tempdir().unwrap();
+    let folder = out.path().to_str().unwrap();
+    let test_signal = ["check", "--driver", "Test signal (no mixer)", "--channels", "1-2", "--out", folder];
+    let (output, text) = run(&[&test_signal[..], &["--seconds", "2"]].concat());
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    for part in ["Have every microphone used once", "NOT the mixer", "2 files, all readable", "NOT GOOD", "Check 20"] {
+        assert!(text.contains(part), "{part:?} is missing in {text}");
+    }
+    let made = out.path().read_dir().unwrap().next().unwrap().unwrap().path();
+    assert_eq!(made.read_dir().unwrap().count(), 3, "they stay, because not all is good");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_recording_started_with_nohup_outlives_its_terminal() {

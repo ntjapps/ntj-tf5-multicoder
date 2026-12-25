@@ -34,12 +34,12 @@ pub fn no_app_nap() {
     std::mem::forget(Activity::new(options, "Listening to the mixer"));
 }
 
-pub fn on_battery() -> bool {
+pub fn on_battery() -> Option<bool> {
     #[link(name = "IOKit", kind = "framework")]
     unsafe extern "C" {
         safe fn IOPSGetTimeRemainingEstimate() -> f64;
     }
     /// `kIOPSTimeRemainingUnlimited`: runs on mains power, or has no battery.
     const UNLIMITED: f64 = -2.0;
-    IOPSGetTimeRemainingEstimate() != UNLIMITED
+    Some(IOPSGetTimeRemainingEstimate() != UNLIMITED)
 }

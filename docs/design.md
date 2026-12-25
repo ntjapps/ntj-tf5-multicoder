@@ -15,14 +15,16 @@ by volunteers. **A lost or damaged recording is the worst failure**; every choic
 | `alsa_input` | ALSA: `cards`, `pcm`, `stream`, `timeline`, `sample` | Linux |
 | `positions` | Finds lost audio from the sample position and the clock; pure arithmetic | all |
 | `sim` | "Test signal" source with 34 channels, for tests and for trying the window without a mixer | all |
-| `engine` | Control thread, pump thread, encoder threads, takes, meters, disk guard, reconnect | all |
+| `engine` | `control`: device, commands, disk guard, reconnect, and in `control/check` the check. `pump`: ring to queues, meters. `take`: a take and its one or two folders. `queue`: what waits for the encoders. `destination`: one folder with its files | all |
+| `check` | The check before a service: reads its files back, judges what was found (`judge`, pure), deletes its files | all |
 | `sink` | `TrackSink`: MP3 (LAME) and WAV / RF64 | all |
 | `obs` | Optional: follow the recording of OBS through its WebSocket server | all |
+| `alert` | Tells people who do not look at the window: `judge` decides (pure), then a message of the system, a tone, a phone | all |
 | `settings`, `names` | Settings file, safe file names | all |
 | `platform`, `disk` | Keep-awake, priorities, one copy per user, battery; free space and what a disk can take | all |
 | `ui` | The window, written against `egui` only, so it is tested without a screen | all |
 | `src/bin/gui` | `ntj-tf5-multicoder`: window, close and shutdown handling. `win`, `mac` and `linux` offer the same functions; `unix` is shared by the last two | all |
-| `src/main.rs` | `ntj-tf5-multicoder-cli`: `drivers`, `probe`, `record` | all |
+| `src/main.rs` | `ntj-tf5-multicoder-cli`: `drivers`, `probe`, `check`, `record` | all |
 | `testdriver/` | A fake 34-channel ASIO driver (DLL) with faults on request. For tests only, never shipped | Windows |
 
 ## Threads
@@ -31,8 +33,14 @@ by volunteers. **A lost or damaged recording is the worst failure**; every choic
    No allocation, lock, file access, logging or panic.
 2. **Control thread** (STA on Windows, owns the `Source`). All driver calls and the Windows message pump. Runs commands and the watchdog.
 3. **Pump thread.** Drains the ring all the time (meters work without recording), computes peaks, hands chunks to the encoders.
-4. **Encoder threads** (2 to 4). Each owns the sinks of its tracks. A slow disk fills the ring, not the callback.
-5. **OBS thread**, only while the link is on. It can only send commands; its failure never reaches the recording.
+4. **Threads of a folder.** One makes the folder and the files, waits for the others at the end and completes `take.txt`; 2 to 4
+   encoder threads each own the sinks of their tracks; one flushes, one writes `take.txt`. No other thread touches the files of a
+   take. A slow disk fills the ring, not the callback.
+5. **Check threads.** One reads the files of a check back, judges and deletes them; one per folder deletes those of a check that was
+   broken off. Neither the control thread nor the window waits for them.
+6. **OBS thread**, only while the link is on. It can only send commands; its failure never reaches the recording.
+7. **Alert threads**: one reads the engine's status 5 times a second and decides, and one for each way, since each may hang. They only
+   read; a panic in them is caught. They start before the window and do not end with it.
 
 ## Rules of the audio path
 
@@ -117,7 +125,7 @@ by volunteers. **A lost or damaged recording is the worst failure**; every choic
 - After a crash or power cut everything up to the last seconds plays. Data is flushed to the disk about every 10 s, not by the encoders.
 - One failed track does not stop the others. When all fail after the take had worked, the disk may be gone for a moment: the engine
   tries again, the first time at once and then with a growing pause, in a new folder.
-- A disk that is stuck costs memory first (up to 256 MB, about 40 s), then the ring, then audio. The window says so from the
+- A disk that is stuck costs memory first (up to 256 MB, at most 30 s), then the ring, then audio. The window says so from the
   control thread's own counts (`Status::writing`), because the pump stands still with the disk. `take.txt` has its own thread, so
   that a line in it never holds up the pump or the control thread.
 - FAT32 has no files above 4 GB: the window warns when WAV is chosen. A take that runs into the limit goes on in a new folder.
@@ -128,6 +136,69 @@ by volunteers. **A lost or damaged recording is the worst failure**; every choic
 - A start from OBS waits until the disk is right. One that fails anyway is `waiting` and tried again with a growing pause; Stop, by OBS
   or the user, ends that.
 - The computer and its screen do not go to sleep while recording. The window warns when it runs on its battery.
+
+## Safety copy
+
+Off by default (`Settings::copy_folder`, `--copy`). A take then has two folders on two disks, and neither may hold up the other.
+
+- Each folder has its own files, encoders, `take.txt` and state. Only the chunks in memory are shared, so that a second folder needs
+  hardly more. MP3 is encoded twice, on purpose: an error in one encoder or file stays there.
+- **One folder that works**: everything as without a copy. A stuck disk fills the memory, then the ring, and then audio is lost and told.
+- **Two folders that work**: when the queue of one is full and the other has room, the full one is given up. The pump goes on with
+  the other without a pause, so nothing is lost. When both are full it waits for the first that gets room. This holds for the main
+  folder as for the copy.
+- What a folder that was given up still has in memory is finished on its own threads. It counts as waiting: when the other folder
+  needs the memory, the newest chunks of the one that was given up are dropped, but only those that the other one has. A folder
+  that joined late does not have the older ones: only then may up to twice the usual memory be in use. `take.txt` says that such a
+  folder was given up.
+- A folder that failed or was given up is tried again with a growing pause (5 s to 60 s), in a new folder, whose `take.txt` says
+  where in the take it begins. It is not tried while threads of the last attempt still hang on that disk.
+- A take begins with one folder. The other gets 1 s to be ready too, so that both begin at the same sample; later it joins as after
+  a pause.
+- The disk guard (1 GB to start, 500 MB to end) counts for each disk. The take ends when no folder is left, and is then tried again
+  as any take, unless both disks are full.
+- Stop waits as long as it takes until one folder is finished, then 30 s more for the other; 2 s when the take goes on after the
+  loss of the device or when OBS stopped it, since the next recording of OBS may begin at any moment. A folder that the pump gave
+  up after Stop does not count as finished. What is not finished then is named (`TakeSummary::unfinished`, `Status::unfinished`),
+  also before the window closes and after a stop without a window, and goes on in the background while the program runs. An
+  operating system may keep the process until such a disk answers. The claim "one copy per user" is therefore given back as soon as
+  the device is closed (`release_driver`): the program can be started again and records to the other disk.
+- What is only in the memory of the last folder that works is lost if its disk never answers again. A folder that joins then has the
+  audio from the place where the queue was full.
+- The same folder twice is refused. Two folders on the same volume (device number, on Windows the name of the volume) only get a
+  warning. Two partitions of one disk are not noticed.
+- With one of two disks the window says **READY, BUT ONLY ONE DISK**, and while recording names the disk that is not written to
+  (`TakeStatus::disks`). Free time is that of the fuller disk. Two folders fill it twice as fast unless their volumes are known to
+  differ: the thread of a folder asks for its volume (`DiskStatus::volume`). The check, the window and the alerts count alike.
+- 34 tracks as MP3 with 192 kbit/s took 14 % of one core of a server processor, with a copy 25 %.
+
+## Check before a service
+
+**Check (1 minute)** in the window and `check` in the command line program: a real recording of the ticked channels, with the present
+settings, through the same path as a take and to every folder of it. It is never a take: `Status::check` and `Status::last_check` are
+its own, its folders are called `Check 2026-12-25 09-00-12`, the window says **CHECKING**, and OBS neither starts nor stops it.
+
+- **It gives way at once.** Record, a start from OBS, another device and the end of the program break it off, at any stage. The
+  control thread never waits for a disk of a check: its folders are opened without waiting, its queues are closed, which frees the
+  pump, and a thread per folder deletes the files when their encoders let go of them. A take may use the folder of a check that is
+  still being finished, but not a disk that hangs. A disk that kept up until then is only called stuck after 30 s.
+- It begins only when 1 GB is still free after it, on one disk for both folders: its files must never be the reason why a take is
+  refused.
+- A folder of a check that fails is not tried again: one failure is what the check is for.
+- It ends after the length of audio that was asked for, or 15 s later if the device delivers too little.
+- The engine only measures (`CheckTake`). `Checker` reads every file back on its own thread, asks for the disks, and `judge` makes a
+  point of each fact: good, not known, look at this, or bad. The worst one is the result. **ALL GOOD needs every point to be good**; what
+  could not be found out is never good. Files that are not read back within 60 s are
+  not known.
+- Points: the device and its rate (measured against the clock, from 10 s on), lost audio, the files (all there, readable, of exactly
+  the length that was written), how far a disk was behind (2 s: look, 8 s: bad), room for 3 hours, channels without any signal
+  (-120 dBFS) or with hardly any (-50 dBFS), clipped channels, battery, sleep, the safety copy, OBS if its link is on.
+  No safety copy is good, since it is a choice, but the report says so. The test signal is bad.
+- MP3 is read frame by frame and compared with the length in its Info tag; the sound itself is not decoded. The files were flushed
+  to the disk before, but the system may answer from its memory: reading back finds what was written wrongly, not a worn disk.
+- Its files are deleted when all is good or when nobody waits for the report: only the names that the check made, and a folder only when it
+  is empty then. Otherwise they stay and the report says where.
+- The report stays, with its age, until it is closed or a take begins, and says when the settings or the device have changed since then.
 
 ## OBS link
 
@@ -148,9 +219,10 @@ The recorder never starts or stops OBS. It does not follow the stream.
 ## Window
 
 Record / Stop, elapsed time, state in words; a strip per input with meter, peak hold, clip mark, name and tick; **Tick all** and
-**Untick all** with a count ("32 of 34 channels will be recorded"); settings; health line (time left on the disk, lost audio,
-device, OBS). Inputs 1 to 32 are ticked at first start. Ticks, names and settings are locked while recording and remembered.
-With nothing ticked, Record is disabled and says why. Closing while recording asks first.
+**Untick all** with a count ("32 of 34 channels will be recorded"); settings; health line (time left on the disk, both folders, lost audio,
+device, OBS). Inputs 1 to 32 are ticked at first start. Ticks, names and settings are remembered, and locked while recording and during
+a check, except the settings of the alerts.
+With nothing ticked, Record is disabled and says why. Closing while recording asks first; a check is no reason to ask.
 
 The state words come from the engine's status only, never from a guess: a take that waits for the mixer or the disk is
 `Status::waiting`, one whose files are being finished `Status::finishing`, a disk that takes nothing `Status::writing`, a recorder
@@ -163,6 +235,34 @@ changes, and a last one says that the recording has ended and why. Only OK in it
 asks a second time, since its exit code for OK is also that of a lost display). A dialog that fails or cannot be shown is no
 answer: it is tried again every few seconds, so on Linux it appears when the display is back. OBS is not followed without the
 window.
+
+## Alerts
+
+Told while a take runs or waits, when it ended by itself, or when its files stay unfinished; never else while idle, and never what
+the user did.
+
+| Level | Trouble |
+|---|---|
+| Alarm | Mixer gone, take cannot be started, interrupted or ended by itself, audio lost, disk stuck, files failed, recorder hangs or died, no signal on any channel (any more, or since the start), OBS records and this program does not |
+| Notice | Disk full within 30 minutes, battery, a ticked channel without a signal any more for 90 s, only one of two disks still has everything (for 10 s), files that are not finished 15 s after the end of a take, or on one disk 15 s after nobody waits for it any more (`Status::unfinished`), whoever ended it |
+
+- A state must last (2 s for the mixer and the disk, 10 s for OBS); audio that is lost is told at once. A take that broke off and went
+  on within that time is told as interrupted, since audio is missing.
+- One alert per trouble; again after 5 minutes, then 10, 20 and so on. "All is well again" once, when a take has run well for 30 s; that
+  time doubles up to 10 minutes, so that a loose plug does not flood a phone.
+- The window adds what only it knows (`Facts`) and flashes its icon. Facts older than 5 s do not count: the window has failed. The
+  signal of the channels and OBS are not watched then. The program ends only after the last alerts are out, or 20 s.
+- A track that failed in one of two folders is a matter of "one disk"; it is "not recorded" only when no folder has it
+  (`TakeStatus::nowhere`). A check is no recording and gives no alerts.
+- **Message of the system.** Balloon of an icon beside the clock on Windows, `osascript` on macOS (an app without a signature has no
+  right to its own), `notify-send` on Linux. Always without a sound.
+- **Tone.** Off by default. Played through the sound system of the computer, never through ASIO or `hw:`, for about a second at a time.
+  Before every time the name of the default output is asked for, without opening it. If it looks like the recorded device or a mixer,
+  or is not known, nothing is played: opening it could change its rate. Windows makes a device that is plugged in the default one,
+  so once at the start is not enough. Without a window nobody can silence it, so it stops after a minute.
+- **Phone.** Off by default. A POST in the format of ntfy; `https` only, except for addresses in the local network; redirects are not
+  followed. It says only what happened, no names. 15 s for a try, then a pause from 2 to 60 s; given up after 15 minutes. The address
+  counts as a secret: it is not in the log.
 
 ## Ending the program
 
