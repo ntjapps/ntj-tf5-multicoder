@@ -6,6 +6,7 @@ use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use multicoder::alert::Alerts;
 use multicoder::engine::{Engine, Origin, Status};
 use multicoder::settings::Settings;
 use multicoder::sink::Format;
@@ -35,7 +36,7 @@ fn a_recording_of_obs_makes_a_take_with_every_ticked_channel() {
     settings.folder = Some(folder.path().to_owned());
     settings.obs.enabled = true;
     settings.obs.port = server.listener.local_addr().unwrap().port();
-    let env = Env { save: Box::new(|_| Ok(())), ..Env::system(None, Vec::new()) };
+    let env = Env { save: Box::new(|_| Ok(())), ..Env::system(None, Vec::new(), Alerts::default()) };
     let recorder: Box<dyn Recorder> = Box::new(Engine::spawn());
     let mut app = App::new(recorder, settings, None, env);
     app.select_driver(TEST_SIGNAL.to_owned());

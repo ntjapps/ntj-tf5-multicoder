@@ -1,8 +1,8 @@
 //! The frame of the window: button and state on top, problems under it, health at the bottom, and the dialogs.
 
-use egui::{Align, Button, CentralPanel, Color32, Frame, Id, Layout, Modal, Panel, RichText, Sense, Ui, vec2};
+use egui::{Align, Button, CentralPanel, Color32, FontId, Frame, Id, Layout, Modal, Panel, RichText, Sense, Ui, vec2};
 
-use crate::engine::{DeviceState, Health, Origin, START_FAILED, Writing};
+use crate::engine::{DeviceState, DiskState, DiskStatus, Health, Origin, START_FAILED, TakeStatus, Writing};
 use crate::sink::{Format, TrackSpec};
 
 use super::{App, Hidden, Phase, STOP_TIMEOUT, text, theme};
@@ -17,7 +17,10 @@ impl App {
         });
         Panel::bottom("health").show(ui, |ui| self.health(ui));
         Panel::right("settings").exact_size(350.0).resizable(false).show(ui, |ui| self.settings_panel(ui));
-        CentralPanel::default().show(ui, |ui| self.strips(ui));
+        CentralPanel::default().show(ui, |ui| {
+            self.check_report(ui);
+            self.strips(ui);
+        });
         self.dialogs(ui.ctx());
     }
 
@@ -50,19 +53,17 @@ impl App {
     }
 
     /// The state in words, with a colour and a shape.
-    fn state_words(&self, ui: &mut Ui, phase: Phase, reason: Option<String>) {
+    fn state_words(&mut self, ui: &mut Ui, phase: Phase, reason: Option<String>) {
+        let can = phase == Phase::Idle && reason.is_none();
+        let check = self.check_words();
         let (word, colour, detail) = match phase {
-            Phase::Idle => match reason {
-                None => {
-                    let failed = self.status.last_take.as_ref().is_some_and(|last| !last.status.failed.is_empty());
-                    let detail = match (self.finished, failed) {
-                        (true, false) => "The files are finished. Press RECORD to start.",
-                        (true, true) => "Finished, but some files have errors: see take.txt. Press RECORD to start.",
-                        _ => "Press RECORD to start.",
-                    };
-                    ("READY", theme::GREEN, detail.to_owned())
-                }
-                Some(reason) => ("NOT READY", theme::AMBER, reason),
+            Phase::Idle => match (reason, check) {
+                (None, Some(detail)) => ("CHECKING", theme::BLUE, detail),
+                (None, None) => match self.one_disk_only() {
+                    Some(why) => ("READY, BUT ONLY ONE DISK", theme::AMBER, format!("{}{why}", self.last_words())),
+                    None => ("READY", theme::GREEN, format!("{}Press RECORD to start.", self.last_words())),
+                },
+                (Some(reason), _) => ("NOT READY", theme::AMBER, format!("{}{reason}", self.last_words())),
             },
             Phase::Starting(_) => ("STARTING...", theme::AMBER, "Creating the files.".to_owned()),
             Phase::Recording(_) if self.status.health == Health::Silent => (
@@ -86,9 +87,23 @@ impl App {
             Phase::Recording(origin) => {
                 let take = self.status.take.as_ref();
                 let tracks = take.map_or(0, |take| take.tracks);
-                let name = take.and_then(|take| take.folder.file_name()).unwrap_or_default().to_string_lossy();
+                let disks = take.map_or(&[][..], |take| &take.disks);
+                let written = |disk: &&DiskStatus| !matches!(disk.state, DiskState::Down { .. });
+                let folder = disks.iter().find(written).and_then(|disk| disk.folder.as_ref());
+                let folder = folder.or(take.map(|take| &take.folder));
+                let name = folder.and_then(|folder| folder.file_name()).unwrap_or_default().to_string_lossy();
+                let places = match (disks.len(), disks.iter().filter(written).count()) {
+                    (0 | 1, _) => String::new(),
+                    (_, 2) => " and in the safety copy".to_owned(),
+                    _ if disks.iter().find(written).is_some_and(|disk| disk.copy) => {
+                        " in the SAFETY COPY only".to_owned()
+                    }
+                    _ => " in the main folder only".to_owned(),
+                };
                 let by = if origin == Origin::Obs { " Started by OBS." } else { "" };
-                ("RECORDING", theme::BRIGHT_RED, format!("{tracks} files in \"{name}\".{by}"))
+                let parts = if disks.iter().all(|disk| written(&disk)) { take.map(in_parts) } else { None };
+                let parts = parts.unwrap_or_default();
+                ("RECORDING", theme::BRIGHT_RED, format!("{tracks} files in \"{name}\"{places}.{parts}{by}"))
             }
             Phase::Stopping => {
                 let lost = match &self.status.device {
@@ -120,6 +135,12 @@ impl App {
                 "Nothing is recorded now. Recording goes on when the mixer answers. STOP gives up.".to_owned(),
             ),
         };
+        // The clock beside it stays free. A window without any room must not bring the size to zero or below, which panics.
+        let size = {
+            let room = ui.available_width() - 30.0 - ui.spacing().item_spacing.x;
+            let galley = ui.painter().layout_no_wrap(word.to_owned(), FontId::proportional(30.0), colour);
+            (30.0 * (room / galley.size().x).min(1.0)).floor().max(12.0)
+        };
         ui.add_space(14.0);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
@@ -132,12 +153,31 @@ impl App {
                 }
                 _ => ui.painter().rect_filled(rect.shrink(4.0), 2.0, colour),
             };
-            ui.label(RichText::new(word).size(30.0).strong().color(colour));
+            ui.label(RichText::new(word).size(size).strong().color(colour));
         });
-        ui.label(detail);
+        ui.horizontal_wrapped(|ui| {
+            if phase == Phase::Idle {
+                self.check_button(ui, can);
+            }
+            ui.label(detail);
+        });
+    }
+
+    /// What became of the last take, before what is said about the next one.
+    fn last_words(&self) -> String {
+        let Some(last) = self.status.last_take.as_ref().filter(|_| self.finished) else { return String::new() };
+        let files = if !last.unfinished.is_empty() {
+            "Finished on one disk only."
+        } else if !last.status.failed.is_empty() {
+            "Finished, but some files have errors: see take.txt."
+        } else {
+            "The files are finished."
+        };
+        format!("{files}{} ", in_parts(&last.status))
     }
 
     fn banners(&mut self, ui: &mut Ui) {
+        self.silence_banner(ui);
         if self.status.health == Health::Dead {
             let message = "THE RECORDER STOPPED because of an error inside it. Restart the program.";
             banner(ui, theme::RED, Color32::WHITE, message, None);
@@ -163,6 +203,7 @@ impl App {
             );
             if banner(ui, theme::RED, Color32::WHITE, &message, Some("OK, I have seen it")) {
                 self.ended = None;
+                self.env.alerts.seen();
             }
         }
         if let Some(warning) = &self.start_failed {
@@ -194,7 +235,36 @@ impl App {
             let message = format!("{} files are NOT being written: {}", take.failed.len(), files.join(", "));
             banner(ui, theme::RED, Color32::WHITE, &message, None);
         }
-        if self.on_battery {
+        for disk in self.status.take.iter().flat_map(|take| &take.disks).filter(|_| self.in_two_folders()) {
+            let name = folder_name(disk);
+            match &disk.state {
+                DiskState::Writing => {}
+                DiskState::Behind => {
+                    let message = format!(
+                        "The disk of {name} does not answer or is too slow. If it is a USB disk, check its cable."
+                    );
+                    banner(ui, theme::AMBER, Color32::BLACK, &message, None);
+                }
+                DiskState::Down { reason } => {
+                    let message = if self.phase() == Phase::Stopping {
+                        format!("The recording is not complete in {name}: {reason}.")
+                    } else {
+                        format!(
+                            "ONLY ONE DISK IS LEFT. Nothing is written to {name}: {reason}. The program keeps trying."
+                        )
+                    };
+                    banner(ui, theme::RED, Color32::WHITE, &message, None);
+                }
+            }
+        }
+        for folder in &self.status.unfinished {
+            let message = format!(
+                "The files in {} may be unfinished: the disk does not answer. Use the other folder.",
+                folder.display()
+            );
+            banner(ui, theme::RED, Color32::WHITE, &message, None);
+        }
+        if self.on_battery == Some(true) {
             let message =
                 "The computer runs on its battery. Plug in the charger, or the recording ends when it is empty.";
             banner(ui, theme::AMBER, Color32::BLACK, message, None);
@@ -204,8 +274,10 @@ impl App {
                            another folder on this computer, or the upload disturbs the recording and fills your account.";
             banner(ui, theme::AMBER, Color32::BLACK, message, None);
         }
-        if self.disk.small_files && self.settings.format == Format::Wav {
-            let message = "The disk is formatted as FAT32, which cannot hold a file above 4 GB. After about 8 hours a WAV \
+        let small =
+            self.main_disk.disk.small_files || (self.copy_folder().is_some() && self.copy_disk.disk.small_files);
+        if small && self.settings.format == Format::Wav {
+            let message = "A disk is formatted as FAT32, which cannot hold a file above 4 GB. After about 8 hours a WAV \
                            recording goes on in a new folder, with a short gap. Use MP3 or another disk.";
             banner(ui, theme::AMBER, Color32::BLACK, message, None);
         }
@@ -221,8 +293,6 @@ impl App {
             }
         }
         let (quiet, all) = self.quiet_channels();
-        // One that came back is told again when it goes the next time.
-        self.hidden_quiet.retain(|n| quiet.contains(n));
         if all {
             let message = "NO SIGNAL ANY MORE on any channel. Check the mixer and the USB cable. A recalled scene can \
                            switch off Direct Out.";
@@ -259,8 +329,8 @@ impl App {
         };
         let spec = TrackSpec { format: self.settings.format, bitrate: self.settings.bitrate, sample_rate: rate };
         let tracks = self.status.take.as_ref().map_or_else(|| self.ticked(), |take| take.tracks);
-        let (disk, disk_colour) = match self.disk.free {
-            Some(free) => match text::seconds_left(free, tracks, spec) {
+        let (disk, disk_colour) = match self.free() {
+            Some(free) => match text::seconds_left(free, tracks * self.folders_on_one_disk(), spec) {
                 Some(left) => {
                     let words = format!("Disk: room for {} ({} free)", text::span(left), text::gigabytes(free));
                     (words, (left < 30 * 60).then_some(theme::BRIGHT_RED))
@@ -288,6 +358,19 @@ impl App {
 
         ui.horizontal_wrapped(|ui| {
             part(ui, disk, disk_colour);
+            if self.in_two_folders() {
+                let words = |disk: &DiskStatus| match (&disk.state, disk.copy) {
+                    (DiskState::Down { .. }, true) => ("Safety copy: NOT written", Some(theme::BRIGHT_RED)),
+                    (DiskState::Down { .. }, false) => ("Main folder: NOT written", Some(theme::BRIGHT_RED)),
+                    (DiskState::Behind, true) => ("Safety copy: disk is slow", Some(theme::AMBER)),
+                    (DiskState::Behind, false) => ("Main folder: disk is slow", Some(theme::AMBER)),
+                    (DiskState::Writing, true) => ("Safety copy: written", None),
+                    (DiskState::Writing, false) => ("Main folder: written", None),
+                };
+                for (words, colour) in self.status.take.iter().flat_map(|take| &take.disks).map(words) {
+                    part(ui, words.to_owned(), colour);
+                }
+            }
             let lost = format!("Lost audio: {}", text::lost_audio(lost_frames, gaps, rate));
             part(ui, lost, (lost_frames > 0).then_some(theme::AMBER));
             let device_colour = matches!(self.status.device, DeviceState::Lost { .. }).then_some(theme::BRIGHT_RED);
@@ -310,12 +393,28 @@ impl App {
         });
     }
 
+    /// The running take has a safety copy.
+    fn in_two_folders(&self) -> bool {
+        self.status.take.as_ref().is_some_and(|take| take.disks.len() > 1)
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.quitting && self.silent_since.is_some() {
             Modal::new(Id::unique("finishing")).show(ctx, |ui| {
                 ui.heading("The recorder does not answer");
                 ui.label("The program closes by itself within about a minute. What was recorded stays on the disk,");
                 ui.label("except for the last seconds.");
+            });
+        } else if self.quitting && self.status.take.is_none() && !self.status.unfinished.is_empty() {
+            Modal::new(Id::unique("unfinished")).show(ctx, |ui| {
+                ui.heading("One disk does not answer");
+                ui.label("The recording is finished on the other disk. These files may be unfinished:");
+                for folder in &self.status.unfinished {
+                    ui.label(folder.display().to_string());
+                }
+                if ui.button("Close the program").clicked() {
+                    self.unfinished_seen = true;
+                }
             });
         } else if self.quitting {
             Modal::new(Id::unique("finishing")).show(ctx, |ui| {
@@ -366,8 +465,23 @@ impl App {
     }
 }
 
+fn folder_name(disk: &DiskStatus) -> &'static str {
+    if disk.copy { "the safety copy" } else { "the main folder" }
+}
+
+/// Which folders do not have the whole take in one piece.
+fn in_parts(take: &TakeStatus) -> String {
+    let parts: Vec<&str> = take.disks.iter().filter(|disk| !disk.whole).map(folder_name).collect();
+    match parts[..] {
+        [] => String::new(),
+        ["the safety copy"] => " The safety copy is not complete: use the main folder.".to_owned(),
+        [_] => " The main folder is not complete: use the safety copy.".to_owned(),
+        _ => " No folder is complete: use both.".to_owned(),
+    }
+}
+
 /// A coloured line across the window. True when its button was clicked.
-fn banner(ui: &mut Ui, fill: Color32, ink: Color32, message: &str, button: Option<&str>) -> bool {
+pub(super) fn banner(ui: &mut Ui, fill: Color32, ink: Color32, message: &str, button: Option<&str>) -> bool {
     let frame = Frame::new().fill(fill).inner_margin(8.0).corner_radius(4.0);
     frame
         .show(ui, |ui| {

@@ -1,16 +1,17 @@
 //! Puts `multicoder::ui` into a window and does what only a real program can.
 
 use std::cell::Cell;
-use std::io::Write;
+use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use multicoder::alert::{Alerts, Parts};
 use multicoder::engine::{Engine, Health, Status, Writing};
 use multicoder::platform;
 use multicoder::settings::Settings;
@@ -24,12 +25,19 @@ const TITLE: &str = "TF5 Multicoder";
 static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 /// Held while the files are being finished.
 static ENDING: Mutex<()> = Mutex::new(());
+/// Not in the window either: they matter most when it has failed.
+static ALERTS: LazyLock<Alerts> = LazyLock::new(Alerts::default);
+/// How the recording ended, for the alerts: the engine is gone then.
+static LAST: Mutex<Option<Status>> = Mutex::new(None);
 /// Set to close the window as if its close button was pressed.
 pub static CLOSE: AtomicBool = AtomicBool::new(false);
 
 struct Window {
     app: App,
-    folder_picker: Option<Receiver<Option<PathBuf>>>,
+    /// The answer, and whether it is for the safety copy.
+    folder_picker: Option<(Receiver<Option<PathBuf>>, bool)>,
+    /// Tells that a folder could not be opened.
+    not_opened: (Sender<io::Error>, Receiver<io::Error>),
     watching_session: bool,
 }
 
@@ -42,12 +50,18 @@ impl eframe::App for Window {
         if CLOSE.swap(false, Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if let Some(picker) = &self.folder_picker {
+        if let Ok(error) = self.not_opened.1.try_recv() {
+            self.app.report(format!("The folder could not be opened: {error}"));
+        }
+        if let Some((picker, copy)) = &self.folder_picker {
+            let copy = *copy;
             match picker.try_recv() {
                 Ok(folder) => {
                     self.folder_picker = None;
-                    if let Some(folder) = folder {
-                        self.app.folder_chosen(folder);
+                    match folder {
+                        Some(folder) if copy => self.app.copy_folder_chosen(folder),
+                        Some(folder) => self.app.folder_chosen(folder),
+                        None => {}
                     }
                 }
                 Err(TryRecvError::Disconnected) => self.folder_picker = None,
@@ -61,10 +75,19 @@ impl eframe::App for Window {
         self.app.ui(ui);
         for action in self.app.take_actions() {
             match action {
-                Action::ChooseFolder(start) => self.choose_folder(ui.ctx(), frame, start),
+                Action::ChooseFolder(start) => self.choose_folder(ui.ctx(), frame, start, false),
+                Action::ChooseCopyFolder(start) => self.choose_folder(ui.ctx(), frame, start, true),
                 Action::OpenFolder(folder) => {
-                    let opened = std::fs::create_dir_all(&folder).and_then(|()| system::open_folder(&folder));
-                    if let Err(error) = opened {
+                    let failed = self.not_opened.0.clone();
+                    // On its own thread: a disk that does not answer must not hold up the window.
+                    let thread = std::thread::Builder::new().name("open folder".to_owned()).spawn(move || {
+                        let opened = std::fs::create_dir_all(&folder).and_then(|()| system::open_folder(&folder));
+                        if let Err(error) = opened {
+                            // Fails only when the program is closing.
+                            let _ = failed.send(error);
+                        }
+                    });
+                    if let Err(error) = thread {
                         self.app.report(format!("The folder could not be opened: {error}"));
                     }
                 }
@@ -79,23 +102,26 @@ impl eframe::App for Window {
 
 impl Window {
     /// The dialog has its own thread, so that the meters and the OBS link go on while it is open.
-    fn choose_folder(&mut self, ctx: &egui::Context, frame: &eframe::Frame, start: Option<PathBuf>) {
+    fn choose_folder(&mut self, ctx: &egui::Context, frame: &eframe::Frame, start: Option<PathBuf>, copy: bool) {
         if self.folder_picker.is_some() {
             return;
         }
-        let mut dialog = rfd::FileDialog::new().set_title("Folder for the recordings").set_parent(frame);
-        if let Some(start) = start.filter(|folder| folder.is_dir()) {
-            dialog = dialog.set_directory(start);
-        }
+        let title = if copy { "Folder for the safety copy" } else { "Folder for the recordings" };
+        let dialog = rfd::FileDialog::new().set_title(title).set_parent(frame);
         let (send, receive) = channel();
         let ctx = ctx.clone();
         let thread = std::thread::Builder::new().name("folder picker".to_owned()).spawn(move || {
+            // Asked here, because its disk may not answer.
+            let dialog = match start.filter(|folder| folder.is_dir()) {
+                Some(start) => dialog.set_directory(start),
+                None => dialog,
+            };
             // Fails only when the program is closing.
             let _ = send.send(dialog.pick_folder());
             ctx.request_repaint();
         });
         match thread {
-            Ok(_) => self.folder_picker = Some(receive),
+            Ok(_) => self.folder_picker = Some((receive, copy)),
             Err(error) => self.app.report(format!("The folder dialog could not be opened: {error}")),
         }
     }
@@ -104,11 +130,23 @@ impl Window {
 /// Ends the recording and returns when the files are finished, also when another thread is at it. It may be called at any
 /// time, from any thread and more than once.
 fn finish() {
-    let _ending = ENDING.lock().unwrap_or_else(PoisonError::into_inner);
+    finish_and_tell(|_| {});
+}
+
+/// As `finish`; `tell` gets the last state, unless another thread has ended the recording.
+fn finish_and_tell(tell: impl FnOnce(&Status)) {
+    let ending = ENDING.lock().unwrap_or_else(PoisonError::into_inner);
     let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some(engine) = engine
-        && !engine.shutdown_within(Duration::from_secs(10))
-    {
+    let Some(engine) = engine else { return };
+    let (closed, last) = engine.shutdown_within(Duration::from_secs(10));
+    if closed {
+        // A disk that hangs may keep this process long after its end, but not the next start of the program.
+        platform::release_driver();
+    }
+    // Nobody else has to wait until the user has read it.
+    drop(ending);
+    tell(&last);
+    if !closed {
         // A driver that hangs would keep an invisible process, and with it the next start of the program.
         platform::end_process(0);
     }
@@ -138,10 +176,22 @@ fn engine_status() -> Option<Status> {
     ENGINE.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(Engine::status)
 }
 
+/// For the alerts.
+fn last_status() -> Option<Status> {
+    engine_status().or_else(|| LAST.lock().unwrap_or_else(PoisonError::into_inner).clone())
+}
+
 /// Stands in for a window that is gone for good. The recording goes on until it ends by itself, a signal ends it, or the
 /// user says so in a dialog. A dialog that fails, or that is closed in another way, ends nothing: it is shown again.
 fn outlive_window() {
-    outlive(|text, current| system::ask(TITLE, text, current), |text| system::message(TITLE, text));
+    let message = |text: &str| {
+        system::message(TITLE, text);
+        // It ended by itself, and where no message can be shown the program would end before the alerts are out.
+        if LAST.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            ALERTS.deliver(Duration::from_secs(20));
+        }
+    };
+    outlive(|text, current| system::ask(TITLE, text, current), message);
 }
 
 fn outlive(ask: impl Fn(&str, &(dyn Fn() -> bool + Sync)) -> bool, message: impl Fn(&str)) {
@@ -160,12 +210,16 @@ fn outlive(ask: impl Fn(&str, &(dyn Fn() -> bool + Sync)) -> bool, message: impl
         );
         if said != going {
             // For somebody who looks for it where no dialog can be shown.
-            let _ = writeln!(std::io::stderr(), "{TITLE}: The window failed. {now}");
+            let _ = writeln!(io::stderr(), "{TITLE}: The window failed. {now}");
             said = going;
         }
         let unchanged = || state() == going;
         if ask(&text, &unchanged) && state().is_some() {
-            return finish();
+            return finish_and_tell(|last| {
+                if let Some(words) = unfinished(last) {
+                    message(&words);
+                }
+            });
         }
         let since = Instant::now();
         while unchanged() && since.elapsed() < PAUSE {
@@ -174,11 +228,31 @@ fn outlive(ask: impl Fn(&str, &(dyn Fn() -> bool + Sync)) -> bool, message: impl
         going = state();
     }
     // Without an engine a signal has ended the recording, and the program ends at once.
-    let last = engine_status().as_ref().map(why_over);
-    finish();
-    if let Some(last) = last {
-        message(&last);
+    let last = engine_status();
+    LAST.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&last);
+    // Said also when the driver hangs, which ends the process.
+    finish_and_tell(|_| {
+        if let Some(last) = last {
+            message(&why_over(&last));
+        }
+    });
+}
+
+/// What the user must know after a stop without a window: they were told that the files will be finished.
+fn unfinished(status: &Status) -> Option<String> {
+    if let Some(take) = &status.take {
+        return Some(format!(
+            "The recorder does not answer. The files in {} may be unfinished.",
+            take.folder.display()
+        ));
     }
+    let folders: Vec<String> = status.unfinished.iter().map(|folder| folder.display().to_string()).collect();
+    (!folders.is_empty()).then(|| {
+        format!(
+            "One disk does not answer. The recording is finished on the other disk.\n\nThese files may be unfinished:\n{}",
+            folders.join("\n")
+        )
+    })
 }
 
 fn why_over(status: &Status) -> String {
@@ -191,9 +265,11 @@ fn why_over(status: &Status) -> String {
     };
     let failed = last.is_some_and(|last| !last.status.failed.is_empty());
     let failed = if failed { " Some files have errors: see take.txt." } else { "" };
-    format!(
-        "THE RECORDING HAS ENDED: {reason}.{failed}\n\nThe files are finished. To record again, press OK and start the program."
-    )
+    let files = match last.and_then(|last| last.unfinished.first()) {
+        Some(folder) => format!("The files in {} may be unfinished, the others are finished.", folder.display()),
+        None => "The files are finished.".to_owned(),
+    };
+    format!("THE RECORDING HAS ENDED: {reason}.{failed}\n\n{files} To record again, press OK and start the program.")
 }
 
 /// In the Music folder, unless that is copied to the internet.
@@ -229,9 +305,9 @@ fn show(opened: &Rc<Cell<bool>>) -> eframe::Result {
         Box::new(move |_| {
             opened.set(true);
             let cloud = system::cloud_folders();
-            let env = Env::system(default_folder(&cloud), cloud);
+            let env = Env::system(default_folder(&cloud), cloud, ALERTS.clone());
             let app = App::new(Box::new(&ENGINE), settings, warning, env);
-            Ok(Box::new(Window { app, folder_picker: None, watching_session: false }))
+            Ok(Box::new(Window { app, folder_picker: None, not_opened: channel(), watching_session: false }))
         }),
     )
 }
@@ -248,6 +324,7 @@ pub fn run() {
     // Before the threads of the engine start.
     system::finish_before_the_end(finish, outlive_window);
     *ENGINE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Engine::spawn());
+    ALERTS.start(last_status, Parts::default());
     let opened = Rc::new(Cell::new(false));
     let mut result = catch_unwind(AssertUnwindSafe(|| show(&opened)));
     // The recording does not need the window. One that failed, for example because the graphics driver was restarted, is
@@ -300,8 +377,10 @@ mod tests {
             elapsed: Duration::ZERO,
             tracks: 1,
             failed: Vec::new(),
+            nowhere: 0,
             lost_frames: 0,
             gaps: 0,
+            disks: Vec::new(),
         }
     }
 
@@ -331,9 +410,20 @@ mod tests {
             reason: "the device was removed".into(),
             expected: false,
             end_missing: false,
+            unfinished: Vec::new(),
         };
         assert!(why_over(&Status { last_take: Some(last.clone()), ..dead }).contains(": internal error"));
         assert!(why_over(&Status { last_take: Some(last), ..Status::default() }).contains(": the device was removed."));
+    }
+
+    #[test]
+    fn files_that_may_be_unfinished_are_named_after_a_stop_without_a_window() {
+        assert_eq!(unfinished(&Status::default()), None);
+        let status = Status { unfinished: vec![PathBuf::from("copy/one")], ..Status::default() };
+        assert!(unfinished(&status).unwrap().ends_with("copy/one"));
+        // The recorder hangs with its take.
+        let status = Status { take: Some(take()), ..Status::default() };
+        assert!(unfinished(&status).unwrap().contains("may be unfinished"));
     }
 
     fn send(command: Command) {
@@ -353,7 +443,7 @@ mod tests {
         send(Command::Open { driver: TEST_SIGNAL.to_owned() });
         wait_for("the test signal", |status| matches!(status.device, DeviceState::Running(_)));
         let tracks = vec![Track { input: 0, name: String::new() }];
-        let config = TakeConfig { folder: folder.to_owned(), tracks, format: Format::Wav, bitrate: 192 };
+        let config = TakeConfig { folder: folder.to_owned(), copy: None, tracks, format: Format::Wav, bitrate: 192 };
         send(Command::Start { config, origin: Origin::User });
         wait_for("a take", |status| status.take.is_some());
     }

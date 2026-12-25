@@ -47,6 +47,6 @@
 	<key>NSNetworkVolumesUsageDescription</key>
 	<string>The recordings are saved in the folder that you choose.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>To follow the recording of OBS when it runs on another computer.</string>
+	<string>To follow the recording of OBS on another computer, and to send alerts to a server in your network.</string>
 </dict>
 </plist>

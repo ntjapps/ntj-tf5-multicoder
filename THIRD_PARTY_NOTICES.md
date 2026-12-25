@@ -12,6 +12,6 @@ The full source of this program with its `Cargo.lock` and its build workflow is 
 <https://github.com/ntjapps/ntj-tf5-multicoder>. Version X.Y.Z is the tag `vX.Y.Z`; the program shows its version and commit under
 **About**. So anyone can build the program again with a changed LAME.
 
-The other Rust libraries are under permissive licences (MIT, Apache-2.0, BSD, Zlib, ISC and similar). The fonts in the window are
+The other Rust libraries are under permissive licences (MIT, Apache-2.0, BSD, Zlib, ISC, CDLA-Permissive-2.0 and similar). The fonts in the window are
 Ubuntu Light (Ubuntu Font Licence 1.0), Noto Emoji (SIL Open Font License 1.1), Hack (MIT and Bitstream Vera) and the emoji icon
 font (MIT). The names, versions and licence texts of all of them are in `licenses/THIRD-PARTY.txt` in the download.

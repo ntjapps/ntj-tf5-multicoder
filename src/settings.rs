@@ -1,4 +1,4 @@
-//! The settings file: ticks, names, folder, format and the OBS link, kept between runs.
+//! The settings file: ticks, names, folder, format, the OBS link and the alerts, kept between runs.
 //!
 //! Loading never fails: a missing file gives the defaults, a damaged one is kept aside (so that nothing is lost and the
 //! next save does not overwrite it) and gives the defaults plus a warning for the window.
@@ -68,6 +68,37 @@ impl fmt::Debug for ObsSettings {
     }
 }
 
+/// The ways to tell that something is wrong.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertSettings {
+    /// Message of the system, and the icon of the window.
+    pub system: bool,
+    /// Off at first: the tone may come out of the loudspeakers of the room.
+    pub sound: bool,
+    pub phone: bool,
+    /// Where the messages for the phone are sent, in the format of ntfy.
+    pub address: String,
+}
+
+impl Default for AlertSettings {
+    fn default() -> Self {
+        Self { system: true, sound: false, phone: false, address: String::new() }
+    }
+}
+
+// Written by hand: whoever knows the address can read the alerts.
+impl fmt::Debug for AlertSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AlertSettings")
+            .field("system", &self.system)
+            .field("sound", &self.sound)
+            .field("phone", &self.phone)
+            .field("address", &if self.address.is_empty() { "<none>" } else { "<hidden>" })
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -75,11 +106,14 @@ pub struct Settings {
     pub driver: Option<String>,
     /// Where the take folders are made.
     pub folder: Option<PathBuf>,
+    /// A second folder for a safety copy; none is made without it.
+    pub copy_folder: Option<PathBuf>,
     pub format: Format,
     /// kbit/s, MP3 only.
     pub bitrate: u32,
     pub channels: Vec<ChannelSetting>,
     pub obs: ObsSettings,
+    pub alerts: AlertSettings,
 }
 
 impl Default for Settings {
@@ -87,10 +121,12 @@ impl Default for Settings {
         Self {
             driver: None,
             folder: None,
+            copy_folder: None,
             format: Format::Mp3,
             bitrate: DEFAULT_MP3_BITRATE,
             channels: (0..DEFAULT_CHANNEL_COUNT).map(ChannelSetting::default_for).collect(),
             obs: ObsSettings::default(),
+            alerts: AlertSettings::default(),
         }
     }
 }
@@ -220,8 +256,8 @@ impl Settings {
         if self.obs.port == 0 {
             self.obs.port = DEFAULT_OBS_PORT;
         }
-        if self.folder.as_ref().is_some_and(|f| f.as_os_str().is_empty()) {
-            self.folder = None;
+        for folder in [&mut self.folder, &mut self.copy_folder] {
+            folder.take_if(|f| f.as_os_str().is_empty());
         }
         if self.driver.as_ref().is_some_and(|d| d.is_empty()) {
             self.driver = None;
@@ -334,6 +370,7 @@ mod tests {
         let mut s = Settings {
             driver: Some("Yamaha Steinberg USB ASIO".into()),
             folder: Some(PathBuf::from(r"D:\Recordings\Sunday")),
+            copy_folder: Some(PathBuf::from(r"E:\Safety copy")),
             format: Format::Wav,
             bitrate: 256,
             obs: ObsSettings { enabled: true, host: "10.0.0.5".into(), port: 4466, password: "p\"w\\".into() },
@@ -370,6 +407,7 @@ mod tests {
         assert!(s.obs.enabled);
         assert_eq!(s.obs.port, 4455);
         assert_eq!(s.channels.len(), 34);
+        assert_eq!(s.copy_folder, None, "a file of the first version has no safety copy");
     }
 
     #[test]
@@ -432,9 +470,20 @@ mod tests {
     }
 
     #[test]
-    fn debug_output_hides_the_password() {
+    fn a_file_from_before_the_alerts_gets_their_defaults() {
+        let d = dir();
+        let path = d.path().join("settings.toml");
+        fs::write(&path, "bitrate = 256\n[obs]\nenabled = true\n").unwrap();
+        let (s, w) = Settings::load_from(&path);
+        assert_eq!((s.bitrate, s.obs.enabled, w), (256, true, None));
+        assert!(s.alerts.system && !s.alerts.sound && !s.alerts.phone && s.alerts.address.is_empty());
+    }
+
+    #[test]
+    fn debug_output_hides_the_password_and_the_address_of_the_alerts() {
         let mut s = Settings::default();
         s.obs.password = "hunter2-secret".into();
+        s.alerts.address = "https://ntfy.sh/hunter2-topic".into();
         let text = format!("{s:?} {:?}", s.obs);
         assert!(!text.contains("hunter2"));
         assert!(text.contains("<hidden>"));

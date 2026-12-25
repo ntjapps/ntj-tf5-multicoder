@@ -11,6 +11,19 @@ pub struct Disk {
     pub unusable: bool,
     /// The disk is formatted as FAT32, which has no files above 4 GB.
     pub small_files: bool,
+    /// Two folders with the same number are on the same volume.
+    pub volume: Option<u64>,
+}
+
+/// The paths mean the same folder. Looks at no disk: a link to the same folder is found by its volume.
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    let plain = |path: &Path| {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        // Windows and macOS do not care about upper and lower case, and a slash at the end means nothing.
+        let text = path.components().collect::<std::path::PathBuf>().to_string_lossy().into_owned();
+        if cfg!(any(windows, target_os = "macos")) { text.to_lowercase() } else { text }
+    };
+    plain(a) == plain(b)
 }
 
 /// Looks at `folder`, or at its nearest parent when it does not exist yet. May take long on a network drive.
@@ -20,7 +33,8 @@ pub fn look(folder: &Path) -> Disk {
     // A link to such a disk, or a file, is there as well but is no place for a folder.
     match absolute.ancestors().find(|p| p.symlink_metadata().is_ok()) {
         Some(dir) if dir.is_dir() && writable(dir) => {
-            Disk { free: crate::platform::disk_free(dir), unusable: false, small_files: is_fat32(dir) }
+            let free = crate::platform::disk_free(dir);
+            Disk { free, unusable: false, small_files: is_fat32(dir), volume: volume_number(dir) }
         }
         _ => Disk { unusable: true, ..Disk::default() },
     }
@@ -93,6 +107,41 @@ fn volume(dir: &Path) -> Option<(u32, String)> {
     known.then(|| (flags, String::from_utf16_lossy(&name[..length])))
 }
 
+/// The name that Windows itself gives to the volume, or for a network drive its path, as a number.
+#[cfg(windows)]
+pub(crate) fn volume_number(dir: &Path) -> Option<u64> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut root = vec![0u16; path.len() + 8];
+    let mut name = [0u16; 64];
+    // SAFETY: `path` ends with a zero, and the buffers are as long as said.
+    let (found, named) = unsafe {
+        (
+            GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) != 0,
+            GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) != 0,
+        )
+    };
+    let text = if named { &name[..] } else { &root[..] };
+    let length = text.iter().position(|&c| c == 0).unwrap_or(text.len());
+    let mut hasher = DefaultHasher::new();
+    String::from_utf16_lossy(&text[..length]).to_lowercase().hash(&mut hasher);
+    found.then(|| hasher.finish())
+}
+
+#[cfg(unix)]
+pub(crate) fn volume_number(dir: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    dir.metadata().ok().map(|data| data.dev())
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn volume_number(_dir: &Path) -> Option<u64> {
+    None
+}
+
 #[cfg(windows)]
 fn is_fat32(dir: &Path) -> bool {
     // "FAT" is FAT16, with an even lower limit; "exFAT" has none that matters.
@@ -122,6 +171,8 @@ fn is_fat32(_dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -131,6 +182,31 @@ mod tests {
             let disk = look(&folder);
             assert!(!disk.unusable && !disk.small_files && disk.free.is_some_and(|free| free > 0), "{disk:?}");
         }
+    }
+
+    #[test]
+    fn folders_on_one_disk_are_known_as_such() {
+        let base = tempfile::tempdir().unwrap();
+        let volume = look(base.path()).volume;
+        assert!(volume.is_some());
+        assert_eq!(volume, look(&base.path().join("not here/nor here")).volume);
+        // `/dev/shm` and `/proc` are never on the disk of a folder.
+        #[cfg(target_os = "linux")]
+        if !look(Path::new("/dev/shm")).unusable {
+            assert_ne!(volume_number(Path::new("/dev/shm")), volume_number(Path::new("/proc")));
+        }
+        #[cfg(target_os = "macos")]
+        assert_ne!(volume_number(Path::new("/dev")), volume);
+    }
+
+    #[test]
+    fn the_same_folder_is_known_however_it_is_written() {
+        let base = std::env::temp_dir().join("Takes");
+        assert!(same_folder(&base, &base.join("")) && same_folder(&base, &base.join(".")));
+        assert!(!same_folder(&base, &base.join("copy")) && !same_folder(&base, Path::new("Takes")));
+        assert!(same_folder(Path::new("Takes"), &std::env::current_dir().unwrap().join("Takes")));
+        let lower = PathBuf::from(base.to_string_lossy().to_lowercase());
+        assert_eq!(same_folder(&base, &lower), cfg!(any(windows, target_os = "macos")));
     }
 
     #[cfg(windows)]

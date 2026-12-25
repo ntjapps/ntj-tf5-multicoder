@@ -35,11 +35,14 @@ mp3lame-encoder = "=0.3.0"
 # LAME 4.0. 0.2.1 (LAME 4.1) leaves out the SIMD code and is about half as fast at our quality setting.
 mp3lame-sys = "=0.2.0"
 rtrb = "0.4.1"
+# The library behind the HTTPS of ureq, with `ring`: the other choice, AWS-LC, needs CMake to build.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 toml = "1"
 tungstenite = "0.30"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [target.'cfg(windows)'.dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
@@ -48,6 +51,8 @@ windows-registry = "0.6.1"
 # 0.61 on purpose: eframe and rfd already use it.
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -57,6 +62,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Power",
     "Win32_System_Shutdown",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

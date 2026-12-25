@@ -55,6 +55,7 @@ before the event, not on the day.
 - Turn off sleep. On Windows also turn off **USB selective suspend** in the power plan; Yamaha advises this for its driver.
 - Turn off Wi-Fi and Bluetooth if you do not need them.
 - Do not make the mixer the default sound device of the computer.
+- Switch on [alerts](#alerts) and press their test buttons.
 
 ## Set up the mixer (once)
 
@@ -71,6 +72,22 @@ The TF5 sends channels 1 to 32 to the computer through each channel's **Direct O
 4. Strips 33 and 34 carry the mixer's recorder source, normally the stereo mix. **Channels 33 to 40, ST IN and the effect returns of
    the mixer have no USB output and cannot be recorded one by one**: use channels 1 to 32 for everything you need.
 
+## Check before the service
+
+Some time before the event, press **Check (1 minute)**. The program makes a real test recording of the ticked channels to your disks. During
+this minute **have every microphone used once**. Then it shows a report, one line per point, the worst first:
+
+- **ALL GOOD**: every point was checked and is good. The test files are deleted.
+- **NOT EVERYTHING COULD BE CHECKED**, **LOOK AT THIS** or **NOT GOOD**: the lines say what is wrong and what to do. Then check again. The
+  test files stay, in folders whose names begin with `Check`; the report says where. Delete them later.
+
+It checks the mixer and its sample rate, lost audio, the files, the speed of each disk and its room for 3 hours, channels without a signal or
+too loud, the charger, sleep, the safety copy, and the link to OBS if it is on. It cannot hear whether a microphone sounds right:
+listen to a real recording for that.
+
+A check is **not a recording**; the window says **CHECKING**. You need not wait for its end: **Record**, or a start from OBS, ends the check
+and starts the recording at once. The report shows its age. Check again when you have changed something.
+
 ## Record
 
 1. Start the program. It opens the mixer by itself, also when you switch the mixer on later; if not, choose it under Settings.
@@ -86,24 +103,64 @@ audio editor. If your editor offers to remove the start delay of MP3 files, use 
 
 While you record: keep the PC plugged in and the lid open, and do not open another recording program, such as a DAW.
 
+### Safety copy to a second disk (optional)
+
+Under Settings choose a second folder, on **another disk**, for example a good USB disk. Every recording is then written to both. If
+one disk fails, fills up or hangs, the recording goes on on the other one without a gap, and the window says **ONLY ONE DISK IS
+LEFT**. The program keeps trying the lost disk and goes on there in a new folder; its `take.txt` says where in the recording that
+folder begins. After Stop the window says which folder is not complete: use the other one. If neither is complete, you need both.
+
+Both disks need the free space given above. **Turn off** ends the safety copy.
+
 ## What happens when something goes wrong
 
 | Problem | What the program does |
 |---|---|
 | Cable pulled, mixer off, driver restarts | Finishes the files, waits, goes on in a **new folder** when the mixer is back |
 | Recording disk gone for a moment | Tries again and goes on in a **new folder** when the disk is back |
-| Recording disk hangs | Keeps the audio in memory for up to 40 seconds and says **THE DISK DOES NOT ANSWER**, then **AUDIO IS BEING LOST** |
+| One of two disks fails, fills up or hangs (with a safety copy) | Goes on on the other disk without a gap, and says which one is lost |
+| One of two disks is missing at the start | Says **READY, BUT ONLY ONE DISK** and which. You can record, but without the safety copy |
+| A disk still hangs after Stop (with a safety copy) | Waits up to 30 seconds, then names the folder whose files may be unfinished. Use the other folder. You can close the program, start it again and record: it uses the other disk. Restart the computer when there is time |
+| The only recording disk hangs | Keeps the audio in memory for up to 40 seconds and says **THE DISK DOES NOT ANSWER**, then **AUDIO IS BEING LOST** |
 | Disk full or not plugged in | Says **NOT READY** and why. If OBS records, the recording starts as soon as the disk is right |
 | The recording cannot be started when OBS starts | Says **NOT RECORDING, TRYING AGAIN** and why, and tries again until it works or you press Stop |
 | Audio is lost and does not come back before the end | Says how many seconds are missing at the end; `take.txt` has it too |
 | The mixer runs at another sample rate than it says | Shows a warning with both rates: check the sample rate of the mixer. Otherwise the files have the wrong speed |
-| The window fails | The recording goes on, and a message says so. Press **OK** in it only to stop the recording. When the recording ends by itself, a message says why. Until you start the program again, OBS does not start or stop anything |
+| The window fails | The recording goes on, and a message says so. Press **OK** in it only to stop the recording. When the recording ends by itself, a message says why. Until you start the program again, OBS does not start or stop anything. [Alerts](#alerts) still work, except for silent channels |
 | Program or PC crashes | The files play up to the last seconds before it. Recording does **not** go on by itself: start the program and press Record |
 | Audio is lost for a moment | Writes silence of the same length to every track, so that they stay together, and shows it. If it cannot tell how much is missing, it says so and adds nothing |
 | One file cannot be written | The other tracks go on |
-| Less than 500 MB free | Ends the recording cleanly |
+| Less than 500 MB free | Ends the recording cleanly, or goes on on the other disk |
 | A ticked channel is silent from the start, or has no signal any more later | Shows a warning: check its Direct Out and its input source |
 | The PC runs on its battery | Shows a warning: plug in the charger |
+
+## Alerts
+
+When something goes wrong during a recording, the program can tell people who do not look at its window. The settings are at the
+bottom of the right side, each with a test button. An alert comes once, again after some minutes while the trouble lasts, and once
+more when all is well.
+
+- **Message on screen**: a message of the system, and the icon of the program flashes or bounces. On at first. On Linux it needs
+  `notify-send` (package `libnotify-bin`). On macOS it comes under the name **Script Editor**: if the test shows nothing, allow
+  messages for that name under **System Settings > Notifications**. A "do not disturb" of the system hides it.
+- **Alarm tone**: off at first, because **everybody hears it if the sound of the computer goes to the loudspeakers of the room**.
+  **SILENCE** at the top of the window stops it. It is not played when the sound of the computer goes to the mixer by USB, since that
+  would disturb the recording.
+- **Message to a phone**: off at first. Needs internet.
+  1. Install the free app [ntfy](https://ntfy.sh) on the phone.
+  2. Press **Make a new address** in the program. Add a subscription in the app with the last part of the address (`tf5-...`).
+  3. Tick **Message to a phone** and press **Test phone**.
+
+  **Anyone who knows the address can read the alerts and send some**, so do not replace it with a word that is easy to guess, and give
+  it only to your team. An alert says only what happened, such as "Audio is being lost.": no names of folders, channels, the computer
+  or you. Your own ntfy server works too: enter its address. With `https` it needs a certificate from a public authority; one that
+  you made yourself is refused. `http` works only in your own network, and only with the IP address of the server or a name that ends
+  in `.local`.
+
+During the [check](#check-before-the-service) there are no alerts: its report says what is wrong.
+
+The alerts are an extra. The network or the phone may fail, so somebody should still look at the window now and
+then. The command line program has no alerts.
 
 ## OBS (optional)
 
@@ -129,7 +186,9 @@ again. The password is stored in the settings file of your user, as OBS does it 
 
 ## Command line
 
-`ntj-tf5-multicoder-cli` has the commands `drivers`, `probe` and `record`; `--help` explains them. Ctrl+C finishes
+`ntj-tf5-multicoder-cli` has the commands `drivers`, `probe`, `check` and `record`; `--help` explains them. `check` makes
+the check described above and ends with 0 only when all is good. `record --copy <folder>` makes the
+safety copy. Ctrl+C finishes
 the files; do that before you log off or shut down. On macOS and Linux a recording that was started with `nohup` goes on when its
 terminal is closed; `kill` with its process number finishes the files.
 

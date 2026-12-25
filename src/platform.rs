@@ -2,6 +2,10 @@
 
 use std::marker::PhantomData;
 use std::path::Path;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicPtr, Ordering};
+#[cfg(not(windows))]
+use std::sync::{Mutex, PoisonError};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -62,8 +66,10 @@ fn free_bytes(dir: &Path) -> Option<u64> {
 /// Keeps the computer and its screen from going to sleep on their own while it lives. Windows ties this to the thread, so the guard
 /// cannot move to another one.
 pub struct KeepAwake {
+    #[cfg(windows)]
+    accepted: bool,
     #[cfg(target_os = "linux")]
-    _inhibitors: linux::Inhibitors,
+    inhibitors: linux::Inhibitors,
     #[cfg(target_os = "macos")]
     _activity: macos::Activity,
     _thread_bound: PhantomData<*const ()>,
@@ -72,21 +78,36 @@ pub struct KeepAwake {
 impl KeepAwake {
     pub fn new() -> Self {
         #[cfg(windows)]
-        {
+        let accepted = {
             use windows_sys::Win32::System::Power::{
                 ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
             };
             // The screen too: with a dark screen many laptops go to sleep all the same.
             // SAFETY: takes flags only.
-            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
-        }
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) != 0 }
+        };
         Self {
+            #[cfg(windows)]
+            accepted,
             #[cfg(target_os = "linux")]
-            _inhibitors: linux::Inhibitors::new(),
+            inhibitors: linux::Inhibitors::new(),
             #[cfg(target_os = "macos")]
             _activity: macos::Activity::recording(),
             _thread_bound: PhantomData,
         }
+    }
+
+    /// Whether the system agreed. `None` when it cannot be asked, or has not answered yet.
+    pub fn works(&self) -> Option<bool> {
+        #[cfg(windows)]
+        return Some(self.accepted);
+        #[cfg(target_os = "linux")]
+        return self.inhibitors.work();
+        // It has no way to refuse.
+        #[cfg(target_os = "macos")]
+        return Some(true);
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        None
     }
 }
 
@@ -141,19 +162,25 @@ pub fn raise_priority() {
     macos::no_app_nap();
 }
 
-/// False when another of our programs has a driver open for this user: two would fight for it. The claim lasts as long
-/// as the process.
+/// What `claim_driver` holds.
+#[cfg(windows)]
+static CLAIM: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+#[cfg(not(windows))]
+static CLAIM: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// False when another of our programs has a driver open for this user: two would fight for it. The claim lasts until
+/// `release_driver`, or as long as the process.
 pub fn claim_driver() -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError};
         use windows_sys::Win32::System::Threading::CreateMutexW;
         use windows_sys::w;
-        // The handle is never closed: Windows removes the mutex with the process.
         // SAFETY: a terminated name and default security; the error is that of this call.
         unsafe {
             let mutex = CreateMutexW(std::ptr::null(), 0, w!("Local\\ntj-tf5-multicoder"));
             let error = GetLastError();
+            CLAIM.store(mutex, Ordering::Relaxed);
             // Access is denied when the other program was started as administrator.
             if mutex.is_null() { error != ERROR_ACCESS_DENIED } else { error != ERROR_ALREADY_EXISTS }
         }
@@ -162,6 +189,24 @@ pub fn claim_driver() -> bool {
     match crate::settings::Settings::path().and_then(|path| path.parent().map(|dir| dir.join("in-use.lock"))) {
         Some(path) => claim_file(&path),
         None => true,
+    }
+}
+
+/// To be called when the driver is closed and the program ends. A process with a thread that hangs in a disk stays, with
+/// all that it holds, until the disk answers: the next start must not wait for that.
+pub fn release_driver() {
+    #[cfg(windows)]
+    {
+        let mutex = CLAIM.swap(std::ptr::null_mut(), Ordering::Relaxed);
+        if !mutex.is_null() {
+            // SAFETY: the handle came from `CreateMutexW` and is closed once.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(mutex) };
+        }
+    }
+    #[cfg(not(windows))]
+    if let Some(file) = CLAIM.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        // Holds also when a program that is just being started from here still has a copy of the file.
+        let _ = file.unlock();
     }
 }
 
@@ -174,13 +219,15 @@ fn claim_file(path: &Path) -> bool {
     }
     let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return true };
     let free = !matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
-    // Kept open until the process ends.
-    std::mem::forget(file);
+    if free {
+        *CLAIM.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+    }
     free
 }
 
 /// Ends the process at once, without a last word to the DLLs in it: a driver that hangs could hang there again.
 pub fn end_process(code: u32) -> ! {
+    release_driver();
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
@@ -196,15 +243,23 @@ pub fn end_process(code: u32) -> ! {
     std::process::exit(code as i32)
 }
 
-/// True when the computer surely runs on its battery.
-pub fn on_battery() -> bool {
+/// Whether the computer runs on its battery, when that is known.
+pub fn on_battery() -> Option<bool> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        /// In `BatteryFlag`: the computer has none.
+        const NO_BATTERY: u8 = 128;
         // SAFETY: plain data, filled by the call.
-        unsafe {
+        let (known, power) = unsafe {
             let mut power: SYSTEM_POWER_STATUS = std::mem::zeroed();
-            GetSystemPowerStatus(&mut power) != 0 && power.ACLineStatus == 0
+            (GetSystemPowerStatus(&mut power) != 0, power)
+        };
+        match power.ACLineStatus {
+            _ if !known => None,
+            0 => Some(true),
+            1 => Some(false),
+            _ => (power.BatteryFlag == NO_BATTERY).then_some(false),
         }
     }
     #[cfg(target_os = "linux")]
@@ -212,27 +267,29 @@ pub fn on_battery() -> bool {
     #[cfg(target_os = "macos")]
     return answer_of_a_thread(macos::on_battery);
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-    false
+    None
 }
 
 /// The last answer, and asks again on a thread: the firmware of some computers takes its time, and the window must not
 /// wait for it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn answer_of_a_thread(ask: fn() -> bool) -> bool {
+fn answer_of_a_thread(ask: fn() -> Option<bool>) -> Option<bool> {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    static ANSWER: AtomicBool = AtomicBool::new(false);
+    static ANSWER: Mutex<Option<bool>> = Mutex::new(None);
     static ASKING: AtomicBool = AtomicBool::new(false);
     if !ASKING.swap(true, Ordering::Relaxed) {
         let thread = std::thread::Builder::new().name("power".into()).spawn(move || {
-            ANSWER.store(ask(), Ordering::Relaxed);
+            let answer = ask();
+            *ANSWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = answer;
             ASKING.store(false, Ordering::Relaxed);
         });
         if thread.is_err() {
             ASKING.store(false, Ordering::Relaxed);
         }
     }
-    ANSWER.load(Ordering::Relaxed)
+    *ANSWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A single-threaded COM apartment for the current thread, which ASIO drivers expect. Does nothing elsewhere.
@@ -307,6 +364,8 @@ mod tests {
         assert!(claim_file(&path));
         // `flock` belongs to the open file, so that this process stands in for another one.
         assert!(!claim_file(&path));
+        release_driver();
+        assert!(claim_file(&path), "it was given back");
         let left_behind = dir.path().join("left.lock");
         std::fs::write(&left_behind, "").unwrap();
         assert!(claim_file(&left_behind));

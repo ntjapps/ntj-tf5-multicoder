@@ -105,9 +105,10 @@ fn a_record_command_before_the_device_is_there_starts_once_it_is() {
         s.take.is_some()
     });
     assert_eq!(status.waiting, None);
+    assert_eq!(status.warning.as_deref(), Some("The recording has started."));
     rig.engine.send(Command::Close);
     let status = rig.wait("closed device", |s| s.device == DeviceState::Closed);
-    assert!(status.take.is_none());
+    assert!(status.take.is_none() && status.warning.is_none());
     assert_eq!(status.last_take.unwrap().reason, "the device was closed");
 }
 
@@ -128,7 +129,7 @@ fn a_driver_that_hangs_while_it_is_closed_is_not_shown_as_recording() {
     assert!(!status.last_take.unwrap().expected);
     assert!(rig.disk.file(&folder, "01 CH 01.wav").lock().unwrap().finished);
     // The program can still be closed.
-    assert!(!rig.engine.shutdown_within(Duration::from_millis(100)));
+    assert!(!rig.engine.shutdown_within(Duration::from_millis(100)).0);
     rig.device.control.lock().unwrap().hangs = false;
 }
 
@@ -145,7 +146,7 @@ fn closing_the_program_waits_for_the_files_but_not_for_the_driver() {
         thread::sleep(Duration::from_millis(600));
         stuck.store(false, Ordering::SeqCst);
     });
-    assert!(!rig.engine.shutdown_within(Duration::from_millis(200)));
+    assert!(!rig.engine.shutdown_within(Duration::from_millis(200)).0);
     assert!(rig.disk.file(&folder, "01 CH 01.wav").lock().unwrap().finished);
     rig.device.control.lock().unwrap().hangs = false;
 }

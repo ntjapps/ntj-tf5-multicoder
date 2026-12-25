@@ -4,14 +4,20 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use multicoder::capture::capture_ring;
-use multicoder::engine::{Command, DeviceState, Engine, Health, Origin, START_FAILED, Status, TakeConfig, Track};
+use multicoder::check::{self, Around, Checker, Grade};
+use multicoder::disk;
+use multicoder::engine::{
+    Command, DeviceState, DiskState, DiskStatus, Engine, Health, Origin, START_FAILED, Status, TakeConfig, Track,
+};
 use multicoder::platform;
 use multicoder::sink::{DEFAULT_MP3_BITRATE, Format, MP3_BITRATES};
 use multicoder::source::{self, MAX_CHANNELS, Source};
@@ -48,23 +54,50 @@ enum Action {
     },
     /// Records until Ctrl+C, or for the given time
     Record {
-        #[arg(long)]
-        driver: String,
-        /// Inputs, for example 1-32 or 1,2,5-8
-        #[arg(long, default_value = "1-32", value_parser = parse_channels)]
-        channels: Channels,
-        /// mp3 or wav
-        #[arg(long, default_value = "mp3", value_parser = parse_format)]
-        format: Format,
-        /// kbit/s, MP3 only
-        #[arg(long, default_value_t = DEFAULT_MP3_BITRATE, value_parser = parse_bitrate)]
-        bitrate: u32,
-        /// Folder in which the folder of the take is made
-        #[arg(long)]
-        out: PathBuf,
+        #[command(flatten)]
+        what: What,
         #[arg(long)]
         seconds: Option<u64>,
     },
+    /// Records for one minute, reads the files back and says whether all is ready for a recording. Ends with an error unless
+    /// all is good
+    Check {
+        #[command(flatten)]
+        what: What,
+        /// Shorter, for a quick try: not everything can be checked then
+        #[arg(long, hide = true, default_value_t = check::LENGTH.as_secs(), value_parser = clap::value_parser!(u64).range(1..=600))]
+        seconds: u64,
+    },
+}
+
+/// What is recorded, and where.
+#[derive(Args)]
+struct What {
+    #[arg(long)]
+    driver: String,
+    /// Inputs, for example 1-32 or 1,2,5-8
+    #[arg(long, default_value = "1-32", value_parser = parse_channels)]
+    channels: Channels,
+    /// mp3 or wav
+    #[arg(long, default_value = "mp3", value_parser = parse_format)]
+    format: Format,
+    /// kbit/s, MP3 only
+    #[arg(long, default_value_t = DEFAULT_MP3_BITRATE, value_parser = parse_bitrate)]
+    bitrate: u32,
+    /// Folder in which the folder of the take is made
+    #[arg(long)]
+    out: PathBuf,
+    /// A second folder, on another disk, for a safety copy of every file
+    #[arg(long)]
+    copy: Option<PathBuf>,
+}
+
+impl What {
+    fn split(self) -> (String, TakeConfig) {
+        let Self { driver, channels, format, bitrate, out, copy } = self;
+        let tracks = channels.0.iter().map(|&input| Track { input, name: String::new() }).collect();
+        (driver, TakeConfig { folder: out, copy, tracks, format, bitrate })
+    }
 }
 
 /// Inputs counted from 0.
@@ -161,9 +194,13 @@ fn main() -> ExitCode {
             Ok(true)
         }
         Action::Probe { driver, seconds } => probe(&driver, seconds).map(|()| true),
-        Action::Record { driver, channels, format, bitrate, out, seconds } => {
-            let tracks = channels.0.iter().map(|&input| Track { input, name: String::new() }).collect();
-            record(driver, TakeConfig { folder: out, tracks, format, bitrate }, seconds)
+        Action::Record { what, seconds } => {
+            let (driver, config) = what.split();
+            record(driver, config, seconds)
+        }
+        Action::Check { what, seconds } => {
+            let (driver, config) = what.split();
+            run_check(driver, config, Duration::from_secs(seconds))
         }
     };
     let code = match result {
@@ -174,6 +211,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     };
+    platform::release_driver();
     FINISHED.store(true, Ordering::SeqCst);
     code
 }
@@ -278,8 +316,34 @@ fn wait<T>(engine: &Engine, mut done: impl FnMut(Status) -> Option<T>) -> T {
     }
 }
 
-/// Returns false when the recording did not end as asked or a track failed.
-fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyhow::Result<bool> {
+fn name(disk: &DiskStatus) -> &'static str {
+    if disk.copy { "safety copy" } else { "main folder" }
+}
+
+fn check_copy(config: &TakeConfig) -> anyhow::Result<()> {
+    if let Some(copy) = &config.copy {
+        anyhow::ensure!(!disk::same_folder(copy, &config.folder), "the safety copy needs another folder than --out");
+        // A disk that does not answer must not hold up the recording.
+        let (send, answer) = channel();
+        let folders = [copy.clone(), config.folder.clone()];
+        let _ = thread::Builder::new().spawn(move || {
+            // Fails only when nobody waits any more.
+            let _ = send.send(folders.map(|folder| disk::look(&folder).volume));
+        });
+        match answer.recv_timeout(Duration::from_secs(2)) {
+            Ok([copy, main]) if copy.is_some() && copy == main => {
+                say!("warning: both folders are on the same disk; when it fails, both are lost");
+            }
+            Ok(_) => {}
+            Err(_) => say!("warning: a disk does not answer"),
+        }
+    }
+    Ok(())
+}
+
+/// Opens the driver, waits for its audio and leaves out the inputs that it does not have.
+fn open(driver: String, config: &mut TakeConfig) -> anyhow::Result<Engine> {
+    check_copy(config)?;
     claim(&driver)?;
     catch_interrupts();
     platform::raise_priority();
@@ -299,7 +363,7 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
         Ok(info) => info,
         Err(e) => {
             // A driver that hangs while loading would hang the end of the process too, and there is no file to finish.
-            if !engine.shutdown_within(Duration::from_secs(2)) {
+            if !engine.shutdown_within(Duration::from_secs(2)).0 {
                 say!("error: {e:#}");
                 platform::end_process(1);
             }
@@ -319,6 +383,53 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
         bail!("none of the chosen inputs exists");
     }
 
+    Ok(engine)
+}
+
+/// Returns false unless every point is good.
+fn run_check(driver: String, mut config: TakeConfig, length: Duration) -> anyhow::Result<bool> {
+    // The first answer may take a moment.
+    let _ = platform::on_battery();
+    let engine = open(driver, &mut config)?;
+    say!("checking for {} s. {}", length.as_secs(), check::WHAT_TO_DO);
+    engine.send(Command::Check { config, length });
+    let found = wait(&engine, |status| match status.last_check {
+        Some(found) => Some(Ok(found)),
+        None if status.health == Health::Dead => Some(Err(anyhow::anyhow!("internal error in the recorder"))),
+        None => interrupted().then(|| Err(anyhow::anyhow!("interrupted"))),
+    });
+    // Before it reads the files: the driver is not needed any more. Without a result this deletes what there is.
+    let (closed, _) = engine.shutdown_within(Duration::from_secs(10));
+    let checked = found.map(|found| {
+        let around = Around { on_battery: platform::on_battery(), obs: None };
+        let checker = Checker::start(found, around, Arc::new(disk::look));
+        loop {
+            if let Some(report) = checker.answer() {
+                return report;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let good = checked.as_ref().is_ok_and(|report| report.overall() == Grade::Good);
+    if let Ok(report) = &checked {
+        for point in &report.points {
+            say!("{:<15}{}: {}", format!("[{}]", point.grade.word()), point.title, point.text);
+        }
+        say!("{}", report.headline());
+        for folder in &report.kept {
+            say!("the files of the check are in {}", folder.display());
+        }
+    }
+    if !closed {
+        say!("warning: the driver does not answer");
+        platform::end_process(u32::from(!good));
+    }
+    checked.map(|_| good)
+}
+
+/// Returns false when the recording did not end as asked, a track failed or a disk does not have all of it.
+fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyhow::Result<bool> {
+    let engine = open(driver, &mut config)?;
     engine.send(Command::Start { config, origin: Origin::User });
     let starting = Instant::now();
     wait(&engine, |status| {
@@ -336,7 +447,7 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
     let mut next_line = started;
     let mut warned = None;
     let mut real_rate = None;
-    let mut folder = None;
+    let mut disks: Vec<DiskStatus> = Vec::new();
     while !interrupted() && seconds.is_none_or(|s| started.elapsed() < Duration::from_secs(s)) {
         let status = engine.status();
         if status.warning != warned {
@@ -357,10 +468,21 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
             break;
         }
         if let Some(take) = &status.take {
-            if folder.as_ref() != Some(&take.folder) {
-                say!("recording {} tracks to {}", take.tracks, take.folder.display());
-                folder = Some(take.folder.clone());
+            for (n, disk) in take.disks.iter().enumerate() {
+                let before = disks.get(n);
+                match (&disk.state, &disk.folder) {
+                    (DiskState::Down { reason }, _) if before.is_none_or(|b| b.state != disk.state) => {
+                        say!("warning: nothing is written to the {}: {reason}. Trying again.", name(disk));
+                    }
+                    (DiskState::Writing | DiskState::Behind, Some(folder))
+                        if before.is_none_or(|b| b.folder != disk.folder) =>
+                    {
+                        say!("recording {} tracks to {}", take.tracks, folder.display());
+                    }
+                    _ => {}
+                }
             }
+            disks.clone_from(&take.disks);
             if Instant::now() >= next_line {
                 next_line += Duration::from_secs(10);
                 let s = take.elapsed.as_secs();
@@ -380,14 +502,21 @@ fn record(driver: String, mut config: TakeConfig, seconds: Option<u64>) -> anyho
 
     engine.send(Command::Stop { origin: Origin::User });
     let last = wait(&engine, |status| (status.take.is_none() && status.waiting.is_none()).then_some(status.last_take));
-    let closed = engine.shutdown_within(Duration::from_secs(10));
+    let (closed, _) = engine.shutdown_within(Duration::from_secs(10));
     let Some(last) = last else { bail!("nothing was recorded") };
     say!("{}: {}", last.status.folder.display(), last.reason);
+    for disk in last.status.disks.iter().filter(|disk| !disk.whole) {
+        say!("warning: the {} does not have the whole recording in one folder", name(disk));
+    }
+    for folder in &last.unfinished {
+        say!("warning: the files in {} may be unfinished: the disk does not answer", folder.display());
+    }
     say!("length: {:.1} s, lost: {} frames", last.status.elapsed.as_secs_f64(), last.status.lost_frames);
     for (file, reason) in &last.status.failed {
         say!("failed: {file}: {reason}");
     }
-    let good = last.expected && !last.end_missing && last.status.failed.is_empty();
+    let whole = last.status.disks.iter().all(|disk| disk.whole);
+    let good = last.expected && !last.end_missing && last.status.failed.is_empty() && whole;
     if !closed {
         say!("warning: the driver does not answer; the files are finished");
         platform::end_process(u32::from(!good));

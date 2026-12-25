@@ -15,7 +15,7 @@ const MARK: f32 = 66.0;
 
 impl App {
     pub(super) fn strips(&mut self, ui: &mut Ui) {
-        let locked = self.busy();
+        let locked = self.locked();
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!locked, |ui| {
                 for (label, ticked) in [("Tick all", true), ("Untick all", false)] {

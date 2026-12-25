@@ -1,6 +1,8 @@
 //! The window, written against `egui` only, so that it is tested without a screen. `src/bin/gui` puts it in a real one.
 //! `App::logic` does the work and runs also while the window is minimised; `App::ui` only draws and takes clicks.
 
+mod alerts;
+mod check;
 mod meter;
 mod panel;
 mod strips;
@@ -17,10 +19,10 @@ use std::time::{Duration, Instant};
 
 use egui::ViewportCommand;
 
-use crate::disk::{self, Disk};
+use crate::alert::Alerts;
+use crate::disk::{self, Disk, same_folder};
 use crate::engine::{
-    Command, DeviceState, Engine, Health, MIN_FREE_TO_START, Meters, Origin, Status, TakeConfig, TakeSummary, Track,
-    Writing,
+    Command, DeviceState, Engine, Health, MIN_FREE_TO_START, Meters, Origin, Status, TakeConfig, TakeSummary, Writing,
 };
 use crate::free_space::{self, FreeSpace};
 use crate::obs::{Follow, FollowAction, ObsEvent, ObsLink, ObsState};
@@ -29,6 +31,7 @@ use crate::sink::{DEFAULT_MP3_BITRATE, MP3_BITRATES};
 use crate::source::{MAX_CHANNELS, TEST_SIGNAL, is_preferred, preference};
 
 use meter::Meter;
+pub(crate) use text::seconds_left;
 
 const FRAME: Duration = Duration::from_millis(40);
 const FRAME_MINIMISED: Duration = Duration::from_millis(500);
@@ -118,9 +121,11 @@ pub struct Env {
     /// Also called on another thread, because it may block.
     pub list_drivers: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     pub disk: free_space::Ask<Disk>,
-    pub on_battery: Box<dyn Fn() -> bool>,
+    pub on_battery: Box<dyn Fn() -> Option<bool>>,
     pub save: Box<Save>,
     pub start_obs: Box<dyn Fn(ObsSettings) -> Box<dyn ObsHandle>>,
+    /// The program around the window starts them, since they go on when the window fails.
+    pub alerts: Alerts,
     pub now: Box<dyn Fn() -> Instant>,
     /// Used while the user has not chosen a folder.
     pub default_folder: Option<PathBuf>,
@@ -129,13 +134,14 @@ pub struct Env {
 }
 
 impl Env {
-    pub fn system(default_folder: Option<PathBuf>, cloud_folders: Vec<PathBuf>) -> Self {
+    pub fn system(default_folder: Option<PathBuf>, cloud_folders: Vec<PathBuf>, alerts: Alerts) -> Self {
         Self {
             list_drivers: Arc::new(crate::source::list_drivers),
             disk: Arc::new(disk::look),
             on_battery: Box::new(crate::platform::on_battery),
             save: Box::new(Settings::save),
             start_obs: Box::new(|settings| -> Box<dyn ObsHandle> { Box::new(ObsLink::start(settings)) }),
+            alerts,
             now: Box::new(Instant::now),
             default_folder,
             cloud_folders,
@@ -148,6 +154,8 @@ impl Env {
 pub enum Action {
     /// Show a folder picker that starts here; answer with `App::folder_chosen`.
     ChooseFolder(Option<PathBuf>),
+    /// The same for the safety copy; answer with `App::copy_folder_chosen`.
+    ChooseCopyFolder(Option<PathBuf>),
     OpenFolder(PathBuf),
 }
 
@@ -173,6 +181,43 @@ impl Phase {
 
     fn shows_stop(self) -> bool {
         self != Self::Idle
+    }
+}
+
+/// Looks at the disk of a folder while nothing is recorded.
+struct DiskWatch {
+    space: FreeSpace<Disk>,
+    disk: Disk,
+    checked: Option<(Instant, PathBuf)>,
+}
+
+impl DiskWatch {
+    fn new(ask: free_space::Ask<Disk>) -> Self {
+        Self { space: FreeSpace::new(ask), disk: Disk::default(), checked: None }
+    }
+
+    fn look(&mut self, folder: Option<PathBuf>, recording: bool, now: Instant) {
+        let answer = self.space.answer();
+        if recording {
+            self.checked = None;
+            return;
+        }
+        let Some(folder) = folder else {
+            self.disk = Disk::default();
+            return;
+        };
+        if let Some((_, disk)) = answer.filter(|(asked, _)| *asked == folder) {
+            self.disk = disk;
+        }
+        let fresh = (self.checked.as_ref())
+            .is_some_and(|(at, checked)| *checked == folder && now.saturating_duration_since(*at) < DISK_EVERY);
+        if !fresh {
+            if self.checked.as_ref().is_some_and(|(_, checked)| *checked != folder) {
+                self.disk = Disk::default();
+            }
+            self.space.check(&folder);
+            self.checked = Some((now, folder));
+        }
     }
 }
 
@@ -217,6 +262,7 @@ pub struct App {
     button_stops: bool,
     button_changed: Option<Instant>,
 
+    check: check::Check,
     ended: Option<TakeSummary>,
     /// Why a take was not started, if the engine said it.
     start_failed: Option<Option<String>>,
@@ -230,13 +276,14 @@ pub struct App {
     problem: Option<String>,
 
     unsaved: Option<Instant>,
-    space: FreeSpace<Disk>,
-    disk: Disk,
-    disk_checked: Option<(Instant, PathBuf)>,
-    on_battery: bool,
+    main_disk: DiskWatch,
+    copy_disk: DiskWatch,
+    on_battery: Option<bool>,
     power_checked: Option<Instant>,
     ask_close: bool,
     quitting: bool,
+    /// The user has read which files may be unfinished, before the program closes.
+    unfinished_seen: bool,
     /// Since when the recorder has not answered.
     silent_since: Option<Instant>,
     about: bool,
@@ -278,6 +325,7 @@ impl App {
             seen_last_take: status.last_take.clone(),
             button_stops: false,
             button_changed: None,
+            check: check::Check::new(&status),
             ended: None,
             start_failed: None,
             hidden_warning: None,
@@ -288,13 +336,13 @@ impl App {
             save_error: None,
             problem: None,
             unsaved: None,
-            space: FreeSpace::new(env.disk.clone()),
-            disk: Disk::default(),
-            disk_checked: None,
-            on_battery: false,
+            main_disk: DiskWatch::new(env.disk.clone()),
+            copy_disk: DiskWatch::new(env.disk.clone()),
+            on_battery: None,
             power_checked: None,
             ask_close: false,
             quitting: false,
+            unfinished_seen: false,
             silent_since: None,
             about: false,
             actions: Vec::new(),
@@ -310,6 +358,7 @@ impl App {
             app.open_the_best();
         }
         app.restart_obs();
+        app.env.alerts.set(app.settings.alerts.clone());
         app
     }
 
@@ -327,17 +376,38 @@ impl App {
         self.phase() != Phase::Idle
     }
 
+    /// The settings must stay as they are.
+    fn locked(&self) -> bool {
+        self.busy() || self.checking()
+    }
+
     pub fn take_actions(&mut self) -> Vec<Action> {
         std::mem::take(&mut self.actions)
     }
 
     pub fn folder_chosen(&mut self, folder: PathBuf) {
-        if self.busy() {
-            self.report("The folder was not changed, because a recording is running.".to_owned());
+        if self.locked() {
+            self.report("The folder was not changed, because a recording or a check is running.".to_owned());
+            return;
+        }
+        if self.settings.copy_folder.as_ref().is_some_and(|copy| same_folder(copy, &folder)) {
+            self.report("The folder was not changed, because it is the folder of the safety copy.".to_owned());
             return;
         }
         self.settings.folder = Some(folder);
         self.changed();
+    }
+
+    pub fn copy_folder_chosen(&mut self, folder: PathBuf) {
+        if self.locked() {
+            self.report("The folder was not changed, because a recording or a check is running.".to_owned());
+        } else if self.folder().is_some_and(|main| same_folder(&main, &folder)) {
+            let why = "The safety copy needs another folder than the recordings, best on another disk.";
+            self.report(why.to_owned());
+        } else {
+            self.settings.copy_folder = Some(folder);
+            self.changed();
+        }
     }
 
     /// Shows a problem of the program around the window.
@@ -348,6 +418,7 @@ impl App {
     /// Writes settings that are still waiting to be written.
     pub fn flush(&mut self) {
         if self.unsaved.take().is_some() {
+            self.env.alerts.set(self.settings.alerts.clone());
             self.save_error = (self.env.save)(&self.settings).err().map(|e| format!("Settings were not saved: {e}"));
         }
     }
@@ -360,6 +431,7 @@ impl App {
         let now = (self.env.now)();
         let status = self.recorder.status();
         self.observe(status, now);
+        self.observe_check(now);
         self.read_meters(now);
         self.look_for_the_mixer(now);
         self.follow_obs(now);
@@ -367,7 +439,9 @@ impl App {
             self.button_stops = !self.button_stops;
             self.button_changed = Some(now);
         }
-        self.check_disk(now);
+        let recording = self.status.take.is_some();
+        self.main_disk.look(self.folder(), recording, now);
+        self.copy_disk.look(self.copy_folder(), recording, now);
         if self.power_checked.is_none_or(|t| now.saturating_duration_since(t) >= POWER_EVERY) {
             self.on_battery = (self.env.on_battery)();
             self.power_checked = Some(now);
@@ -376,6 +450,7 @@ impl App {
             self.flush();
         }
         self.handle_close(ctx);
+        self.tell_the_alerts(ctx);
 
         let minimised = ctx.input(|i| i.viewport().minimized == Some(true));
         ctx.request_repaint_after(if minimised { FRAME_MINIMISED } else { FRAME });
@@ -528,8 +603,10 @@ impl App {
     fn folder_is_in_a_cloud(&self) -> bool {
         // Windows and macOS do not care about upper and lower case.
         let lower = |path: &Path| path.to_string_lossy().to_lowercase();
-        let Some(folder) = self.folder().map(|folder| lower(&folder)) else { return false };
-        self.env.cloud_folders.iter().any(|cloud| Path::new(&folder).starts_with(lower(cloud)))
+        self.folder().into_iter().chain(self.copy_folder()).any(|folder| {
+            let folder = lower(&folder);
+            self.env.cloud_folders.iter().any(|cloud| Path::new(&folder).starts_with(lower(cloud)))
+        })
     }
 
     fn restart_obs(&mut self) {
@@ -597,6 +674,69 @@ impl App {
         chosen.or_else(|| self.env.default_folder.clone())
     }
 
+    /// Where the safety copy goes. The folder of the recordings itself, from an edited settings file, is no copy.
+    fn copy_folder(&self) -> Option<PathBuf> {
+        let main = self.folder();
+        self.settings.copy_folder.clone().filter(|copy| main.is_none_or(|main| !same_folder(&main, copy)))
+    }
+
+    /// Both folders are on one disk, as far as is known.
+    fn copy_on_the_same_disk(&self) -> bool {
+        let volume = self.copy_disk.disk.volume;
+        self.copy_folder().is_some() && volume.is_some() && volume == self.main_disk.disk.volume
+    }
+
+    /// Free bytes for a recording: with a safety copy those of the fuller disk.
+    fn free(&self) -> Option<u64> {
+        let copy = self.copy_folder().is_some().then_some(&self.copy_disk);
+        let usable = [Some(&self.main_disk), copy].into_iter().flatten().filter(|watch| !watch.disk.unusable);
+        let known = usable.filter_map(|watch| watch.disk.free).min();
+        if self.status.take.is_some() { self.status.disk_free.or(known) } else { known }
+    }
+
+    /// How many folders a recording fills on the same disk.
+    fn folders_on_one_disk(&self) -> usize {
+        let (main, copy) = (&self.main_disk.disk, &self.copy_disk.disk);
+        if let Some(take) = &self.status.take {
+            take.folders_on_one_disk()
+        } else if self.copy_folder().is_none() || main.unusable || copy.unusable {
+            1
+        } else {
+            // Not known counts as the same, as in the check.
+            let apart = main.volume.is_some() && copy.volume.is_some() && main.volume != copy.volume;
+            if apart { 1 } else { 2 }
+        }
+    }
+
+    /// Why nothing can be recorded to a folder.
+    fn disk_trouble(&self, folder: &Path, disk: &Disk) -> Option<String> {
+        if self.status.unfinished.iter().chain(&self.status.unfinished_checks).any(|take| take.parent() == Some(folder))
+        {
+            Some("Its disk does not answer. Unplug it and plug it in again, or restart the computer.".to_owned())
+        } else if disk.unusable {
+            Some("Nothing can be written there. Is its disk plugged in?".to_owned())
+        } else {
+            let free = disk.free.filter(|free| *free < MIN_FREE_TO_START)?;
+            Some(format!("The disk is full: only {} are free. Delete old recordings.", text::gigabytes(free)))
+        }
+    }
+
+    /// What is wrong with the main folder and with the safety copy.
+    fn disk_troubles(&self) -> (Option<String>, Option<String>) {
+        let main = self.folder().and_then(|folder| self.disk_trouble(&folder, &self.main_disk.disk));
+        (main, self.copy_folder().and_then(|folder| self.disk_trouble(&folder, &self.copy_disk.disk)))
+    }
+
+    /// A recording can start, but on one of the two disks only.
+    fn one_disk_only(&self) -> Option<String> {
+        self.copy_folder()?;
+        match self.disk_troubles() {
+            (Some(why), None) => Some(format!("Only the safety copy would be written. The main folder: {why}")),
+            (None, Some(why)) => Some(format!("There would be no safety copy. Its folder: {why}")),
+            _ => None,
+        }
+    }
+
     fn ticked(&self) -> usize {
         self.settings.channels.iter().take(self.inputs).filter(|c| c.ticked).count()
     }
@@ -627,25 +767,23 @@ impl App {
             Some("No channel is ticked.".to_owned())
         } else if self.folder().is_none() {
             Some("No folder is set. Choose one under Settings.".to_owned())
-        } else if self.disk.unusable {
-            let why = "Nothing can be written to the folder for the recordings. Is its disk plugged in? Choose another \
-                       folder under Settings.";
-            Some(why.to_owned())
-        } else if let Some(free) = self.disk.free.filter(|free| *free < MIN_FREE_TO_START) {
-            let free = text::gigabytes(free);
-            Some(format!("The disk is full: only {free} are free. Delete old recordings or choose another folder."))
         } else {
-            None
+            let copy = self.copy_folder().is_some();
+            match self.disk_troubles() {
+                (Some(why), None) if !copy => {
+                    Some(format!("The folder for the recordings: {why} Or choose another folder under Settings."))
+                }
+                (Some(why), Some(copy)) => {
+                    Some(format!("The folder for the recordings: {why} The safety copy: {copy}"))
+                }
+                _ => None,
+            }
         }
     }
 
     fn start(&mut self, origin: Origin) {
-        let Some(folder) = self.folder() else { return };
-        let tracks = (self.settings.channels.iter().take(self.inputs).enumerate())
-            .filter(|(_, channel)| channel.ticked)
-            .map(|(input, channel)| Track { input, name: channel.name.clone() })
-            .collect();
-        let config = TakeConfig { folder, tracks, format: self.settings.format, bitrate: self.settings.bitrate };
+        let Some(config) = self.config() else { return };
+        let config = TakeConfig { copy: self.copy_folder(), ..config };
         // What is recorded is also what is found again after a crash.
         self.flush();
         self.recorder.send(Command::Start { config, origin });
@@ -694,7 +832,7 @@ impl App {
                 self.drivers_listed = now;
                 if let Ok(drivers) = answer
                     && !self.driver_chosen
-                    && !self.busy()
+                    && !self.locked()
                 {
                     self.drivers = drivers;
                     self.open_the_best();
@@ -702,7 +840,7 @@ impl App {
             }
             None => {}
         }
-        if self.driver_chosen || self.busy() || now.saturating_duration_since(self.drivers_listed) < DRIVERS_EVERY {
+        if self.driver_chosen || self.locked() || now.saturating_duration_since(self.drivers_listed) < DRIVERS_EVERY {
             return;
         }
         let (send, receive) = channel();
@@ -726,7 +864,7 @@ impl App {
 
     pub fn select_driver(&mut self, driver: String) {
         // A list that was open when a recording started can still be clicked.
-        if self.busy() {
+        if self.locked() {
             return;
         }
         self.driver_chosen = true;
@@ -753,38 +891,12 @@ impl App {
         self.obs_edited = Some((self.env.now)());
     }
 
-    fn check_disk(&mut self, now: Instant) {
-        let answer = self.space.answer();
-        if self.status.take.is_some() {
-            self.disk.free = self.status.disk_free.or(self.disk.free);
-            self.disk_checked = None;
-            return;
-        }
-        let Some(folder) = self.folder() else {
-            self.disk = Disk::default();
-            return;
-        };
-        if let Some((_, disk)) = answer.filter(|(asked, _)| *asked == folder) {
-            self.disk = disk;
-        }
-        let fresh = self
-            .disk_checked
-            .as_ref()
-            .is_some_and(|(at, checked)| *checked == folder && now.saturating_duration_since(*at) < DISK_EVERY);
-        if !fresh {
-            if self.disk_checked.as_ref().is_some_and(|(_, checked)| *checked != folder) {
-                self.disk = Disk::default();
-            }
-            self.space.check(&folder);
-            self.disk_checked = Some((now, folder));
-        }
-    }
-
     fn handle_close(&mut self, ctx: &egui::Context) {
         // "Stop and close" closes only when the take is over, so that the window shows the files being finished.
         let silent = self.silent_since.map(|t| (self.env.now)().saturating_duration_since(t));
         let given_up = silent.is_some_and(|silent| silent > QUIT_TIMEOUT);
-        let done = self.quitting && (self.status.take.is_none() || given_up);
+        let told = self.status.unfinished.is_empty() || self.unfinished_seen;
+        let done = self.quitting && ((self.status.take.is_none() && told) || given_up);
         if ctx.input(|i| i.viewport().close_requested()) && self.busy() && !done {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));

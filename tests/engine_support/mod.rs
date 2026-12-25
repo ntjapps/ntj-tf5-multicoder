@@ -139,9 +139,17 @@ pub struct Disk {
     pub faults: Arc<Mutex<Vec<(String, Fault)>>>,
     /// While set, writing does not return.
     pub stuck: Arc<AtomicBool>,
+    /// Writing does not return once this many samples are in the file.
+    pub stuck_after: Arc<AtomicU64>,
+    /// How many calls hang in writing at present.
+    pub hanging: Arc<AtomicU64>,
+    /// While set, the disk does not answer when something is to be created.
+    pub deaf: Arc<AtomicBool>,
     /// While set, writing and creating fail.
     pub gone: Arc<AtomicBool>,
     pub free: Arc<AtomicU64>,
+    /// While set, files are made as in the program.
+    pub real: Arc<AtomicBool>,
     journal: Journal,
 }
 
@@ -151,8 +159,12 @@ impl Disk {
             files: Arc::default(),
             faults: Arc::default(),
             stuck: Arc::default(),
+            stuck_after: Arc::new(AtomicU64::new(u64::MAX)),
+            hanging: Arc::default(),
+            deaf: Arc::default(),
             gone: Arc::default(),
             free: Arc::new(AtomicU64::new(100_000_000_000)),
+            real: Arc::default(),
             journal: journal.clone(),
         }
     }
@@ -172,6 +184,12 @@ impl Disk {
     }
 
     pub fn create(&self, path: &Path, spec: TrackSpec) -> io::Result<Box<dyn TrackSink>> {
+        while self.deaf.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        if self.real.load(Ordering::SeqCst) {
+            return multicoder::sink::create(path, spec);
+        }
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.ends_with(spec.extension()));
         let fault = self.faults.lock().unwrap().iter().find(|(p, _)| name.starts_with(p)).map(|(_, f)| *f);
@@ -195,13 +213,15 @@ struct FakeSink {
 
 impl TrackSink for FakeSink {
     fn write(&mut self, samples: &[i32]) -> io::Result<()> {
-        while self.disk.stuck.load(Ordering::SeqCst) {
+        let length = self.recorded.lock().unwrap().samples.len();
+        self.disk.hanging.fetch_add(1, Ordering::SeqCst);
+        while self.disk.stuck.load(Ordering::SeqCst) || length as u64 >= self.disk.stuck_after.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(1));
         }
+        self.disk.hanging.fetch_sub(1, Ordering::SeqCst);
         if self.disk.gone.load(Ordering::SeqCst) {
             return Err(io::Error::other("the disk is gone"));
         }
-        let length = self.recorded.lock().unwrap().samples.len();
         match self.fault {
             Some(Fault::WriteAfter(n)) if length >= n => return Err(io::Error::other("disk broke")),
             Some(Fault::PanicAfter(n)) if length >= n => panic!("sink broke"),
@@ -241,10 +261,27 @@ pub fn timing() -> Timing {
     }
 }
 
+/// A test that fails must not hang: dropping the engine waits for the disks.
+struct Release([Disk; 2]);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        for disk in &self.0 {
+            disk.stuck.store(false, Ordering::SeqCst);
+            disk.deaf.store(false, Ordering::SeqCst);
+            disk.stuck_after.store(u64::MAX, Ordering::SeqCst);
+        }
+    }
+}
+
 pub struct Rig {
+    /// Dropped before the engine.
+    release: Release,
     pub engine: Engine,
     pub device: Device,
     pub disk: Disk,
+    /// The disk of the safety copy.
+    pub second: Disk,
     pub journal: Journal,
     pub folder: tempfile::TempDir,
 }
@@ -254,7 +291,12 @@ impl Rig {
         let journal = Journal::default();
         let device = Device::new(&journal);
         let disk = Disk::new(&journal);
-        let (for_open, for_create, free) = (device.clone(), disk.clone(), disk.free.clone());
+        let second = Disk::new(&journal);
+        let folder = tempfile::tempdir().unwrap();
+        let copies = folder.path().join("copy");
+        let (for_open, disks) = (device.clone(), [disk.clone(), second.clone()]);
+        let of = move |path: &Path| disks[usize::from(path.starts_with(&copies))].clone();
+        let for_create = of.clone();
         let engine = Engine::spawn_with(Parts {
             open: Box::new(move |name: &str, rate| -> anyhow::Result<Box<dyn Source>> {
                 let mut control = for_open.control.lock().unwrap();
@@ -273,20 +315,26 @@ impl Rig {
                 drop(control);
                 Ok(Box::new(FakeSource { info, device: for_open.clone() }))
             }),
-            create: Box::new(move |path: &Path, spec| for_create.create(path, spec)),
-            disk_free: Arc::new(move |_: &Path| Some(free.load(Ordering::SeqCst))),
+            create: Arc::new(move |path: &Path, spec| for_create(path).create(path, spec)),
+            disk_free: Arc::new(move |path: &Path| Some(of(path).free.load(Ordering::SeqCst))),
             timing,
         });
-        Rig { engine, device, disk, journal, folder: tempfile::tempdir().unwrap() }
+        let release = Release([disk.clone(), second.clone()]);
+        Rig { release, engine, device, disk, second, journal, folder }
     }
 
     pub fn config(&self, inputs: &[usize]) -> TakeConfig {
         TakeConfig {
             folder: self.folder.path().join("recordings"),
+            copy: None,
             tracks: inputs.iter().map(|&input| Track { input, name: String::new() }).collect(),
             format: Format::Wav,
             bitrate: 192,
         }
+    }
+
+    pub fn config_with_copy(&self, inputs: &[usize]) -> TakeConfig {
+        TakeConfig { copy: Some(self.folder.path().join("copy")), ..self.config(inputs) }
     }
 
     pub fn wait(&self, what: &str, mut condition: impl FnMut(&Status) -> bool) -> Status {
@@ -296,7 +344,9 @@ impl Rig {
             if condition(&status) {
                 return status;
             }
-            assert!(Instant::now() < deadline, "no {what}: {status:?}");
+            if Instant::now() >= deadline {
+                panic!("no {what}: {status:?}");
+            }
             thread::sleep(Duration::from_millis(2));
         }
     }
