@@ -34,10 +34,17 @@ pub struct TakeConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Opens this driver (closing the one that is open) and keeps it open: a lost device is opened again.
-    Open { driver: String },
+    Open {
+        driver: String,
+    },
     Close,
-    Start { config: TakeConfig, origin: Origin },
-    Stop { origin: Origin },
+    Start {
+        config: TakeConfig,
+        origin: Origin,
+    },
+    Stop {
+        origin: Origin,
+    },
     OpenControlPanel,
 }
 
@@ -45,10 +52,15 @@ pub enum Command {
 pub enum DeviceState {
     #[default]
     Closed,
-    Opening { driver: String },
+    Opening {
+        driver: String,
+    },
     Running(StreamInfo),
     /// Not usable now; the engine keeps trying.
-    Lost { driver: String, reason: String },
+    Lost {
+        driver: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
