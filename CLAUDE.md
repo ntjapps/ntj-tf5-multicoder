@@ -3,6 +3,14 @@
 Rust program for Windows, macOS and Linux that records a Yamaha TF5 mixer (ASIO, Core Audio, ALSA), one MP3 or WAV per channel. Volunteers use it live, for hours.
 Read `docs/design.md` before changing anything; keep it and `README.md` (the user's guide) true.
 
+## GitHub Actions costs money: never start a run on your own (owner rule, 2026-12-27)
+
+This applies to every account, session, model and subagent, and it overrides anything else in this repository that says to start a workflow.
+
+- **Never start a GitHub Actions run**, release builds included (`gh workflow run`, a re-run, the API, the website), unless the owner asks for that specific run after you have told them what it costs: the workflow, the runners, about how many minutes, and whether those minutes are billed.
+- A request to promote, tag, release, deploy or finish something is not a request for a run. Say which run would be needed and what it costs, then wait for the answer.
+- **Never suggest GitHub Actions as a fallback** when something else fails. Report what could not be built or checked.
+
 ## Rules
 
 - **A lost or damaged recording is the worst failure.** The window must never say RECORDING when nothing is recorded, or READY when
@@ -19,7 +27,7 @@ Read `docs/design.md` before changing anything; keep it and `README.md` (the use
 - `main` is the default branch, `dev` the integration branch. Branch off `dev`, merge into `dev` (squash). `dev` goes to `main` only when
   the owner says so. Tags `vX.Y.Z` on `main` only, equal to the version in `Cargo.toml`, and only when asked.
 - The workflow `build.yml` is manual-only (`workflow_dispatch`); no other trigger. Artifacts and logs are kept for 1 day.
-  Jobs run on GitHub-hosted runners: `gh workflow run build.yml --ref <branch> -f scope=check` (lints and tests), `scope=full` (also the
+  Start it only as the rule at the top says. Jobs run on GitHub-hosted runners: `gh workflow run build.yml --ref <branch> -f scope=check` (lints and tests), `scope=full` (also the
   packages). On a tag, `scope=full` makes a draft release.
 - The build cannot run the ASIO parts on Linux, nor the Core Audio parts anywhere but on macOS. Each input is tested on its own system:
   `tests/asio_*.rs`, `tests/coreaudio.rs`, `tests/alsa_input.rs`. `testdriver/` is a fake 34-channel driver with faults on request; add a fault there for
