@@ -123,7 +123,9 @@ jobs:
             Copy-Item -Recurse licenses $dir
             python scripts/third_party.py "$dir/licenses/THIRD-PARTY.txt" $env:TARGET
             if ($LASTEXITCODE -ne 0) { throw "the licence texts could not be collected" }
-            Compress-Archive -Path $dir -DestinationPath "dist/$name.zip"
+            # Not Compress-Archive: the one of Windows PowerShell 5.1 writes backslashes in the zip's paths. This is Windows' own tar.
+            & "$env:SystemRoot\System32\tar.exe" -a -c -f "dist/$name.zip" -C dist $name
+            if ($LASTEXITCODE -ne 0) { throw "the zip could not be written" }
             (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
             New-Item -ItemType Directory -Force artifacts | Out-Null
             Copy-Item "dist/$name.zip", "dist/$name.zip.sha256" artifacts
@@ -181,6 +183,8 @@ jobs:
           no_output_timeout: 15m
           command: cargo test --locked --workspace --no-fail-fast --target x86_64-apple-darwin
 
+# Each job entry has a tag filter: without it CircleCI makes no job for a run on a tag. A pushed tag still runs nothing:
+# target is "none" then, and no workflow matches.
 workflows:
   windows:
     when:
@@ -188,11 +192,13 @@ workflows:
         - equal: ["windows", << pipeline.parameters.target >>]
         - equal: ["all", << pipeline.parameters.target >>]
     jobs:
-      - windows
+      - windows:
+          filters: {tags: {only: /.*/}}
   macos:
     when:
       or:
         - equal: ["macos", << pipeline.parameters.target >>]
         - equal: ["all", << pipeline.parameters.target >>]
     jobs:
-      - macos
+      - macos:
+          filters: {tags: {only: /.*/}}
