@@ -1,0 +1,204 @@
+# Windows tests and packages, and macOS tests (no packaging: the macOS package is built by codemagic.yaml). This repository
+# is public: GitHub (.github/workflows/build.yml) stays the main run, with Linux and the releases; this is the second option.
+# Manual only, because minutes cost money: nothing runs on a push or on a schedule (target is "none" then, and no workflow matches).
+# Start it in the CircleCI web app: the project > Trigger Pipeline > choose the branch > Add +, parameter "target" = windows, macos
+# or all > Run Pipeline. A tag vX.Y.Z (equal to the version in Cargo.toml) is started through the CircleCI API.
+# Credits, estimated, not measured: windows about 30 min x 40 = 1,200; macos up to about 20 min x 200 = 4,000; all up to 5,200.
+# The Free plan has 30,000 a month in total and stops a job after 1 hour.
+# Logs and artifacts are public, as this repository is. The windows job checks first, then packages; its zip is a job artifact.
+version: 2.1
+
+parameters:
+  target:
+    type: enum
+    enum: ["none", "windows", "macos", "all"]
+    default: "none"
+
+jobs:
+  windows:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: powershell.exe -ExecutionPolicy Bypass
+    environment:
+      CARGO_TERM_COLOR: always
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - checkout
+      - run:
+          name: Install Rust
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -UseBasicParsing -Uri https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -OutFile "$env:TEMP\rustup-init.exe"
+            & "$env:TEMP\rustup-init.exe" -y --profile minimal --default-toolchain stable --component "clippy"
+            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
+            & "$env:USERPROFILE\.cargo\bin\rustc.exe" --version
+            if ($LASTEXITCODE -ne 0) { throw "rustc does not run" }
+      - run:
+          name: Clippy
+          no_output_timeout: 15m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $env:GITHUB_SHA = $env:CIRCLE_SHA1
+            cargo clippy --locked --workspace --all-targets --target $env:TARGET -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "clippy failed" }
+      # The tests in tests/asio_*.rs run against it.
+      - run:
+          name: Build and register the fake ASIO driver
+          when: always
+          no_output_timeout: 15m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            cargo build --locked -p multicoder-testdriver --target $env:TARGET
+            if ($LASTEXITCODE -ne 0) { throw "the test driver did not build" }
+            $dll = (Resolve-Path "target/$env:TARGET/debug/multicoder_testdriver.dll").Path
+            $run = Start-Process regsvr32.exe -ArgumentList '/s', "`"$dll`"" -Wait -PassThru
+            if ($run.ExitCode -ne 0) { throw "regsvr32 failed with $($run.ExitCode)" }
+      - run:
+          name: Test
+          when: always
+          no_output_timeout: 15m
+          # tests/asio_support skips when the driver is missing, unless GITHUB_ACTIONS is set. Here it must fail too.
+          environment:
+            GITHUB_ACTIONS: "true"
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $env:GITHUB_SHA = $env:CIRCLE_SHA1
+            cargo test --locked --workspace --no-fail-fast --target $env:TARGET
+            if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+      - run:
+          name: Build release
+          no_output_timeout: 20m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $env:GITHUB_SHA = $env:CIRCLE_SHA1
+            cargo build --locked --release --target $env:TARGET
+            if ($LASTEXITCODE -ne 0) { throw "the release build failed" }
+      # The program that goes into the zip records from the fake 34-channel driver registered above, as it would from a mixer.
+      - run:
+          name: Try the finished program
+          no_output_timeout: 5m
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $cli = "target/$env:TARGET/release/ntj-tf5-multicoder-cli.exe"
+            & $cli drivers
+            if ($LASTEXITCODE -ne 0) { throw "drivers failed" }
+            & $cli probe --driver "Multicoder Test Driver" --seconds 3
+            if ($LASTEXITCODE -ne 0) { throw "probe failed" }
+            foreach ($format in 'mp3', 'wav') {
+              $out = "$env:TEMP/try-$format"
+              & $cli record --driver "Multicoder Test Driver" --channels 1-34 --format $format --out $out --seconds 8
+              if ($LASTEXITCODE -ne 0) { throw "record failed" }
+              $files = Get-ChildItem $out -Recurse -Filter "*.$format"
+              Get-ChildItem $out -Recurse -Filter take.txt | Get-Content
+              if ($files.Count -ne 34) { throw "$($files.Count) files instead of 34" }
+              $sizes = $files | Select-Object -ExpandProperty Length -Unique
+              if (@($sizes).Count -ne 1) { throw "the $format files differ in length: $sizes" }
+              if ($sizes -lt 100000) { throw "the $format files are too short: $sizes" }
+            }
+            # The runner has no graphics card, so the window may be replaced by a message. Either way the program must load and stay.
+            $gui = Start-Process "target/$env:TARGET/release/ntj-tf5-multicoder.exe" -PassThru
+            Start-Sleep -Seconds 8
+            if ($gui.HasExited) { throw "the window program ended by itself with $($gui.ExitCode)" }
+            Stop-Process -Id $gui.Id
+      - run:
+          name: Package
+          command: |
+            $ErrorActionPreference = 'Stop'
+            $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+            $metadata = cargo metadata --no-deps --format-version 1
+            if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
+            $ver = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq 'ntj-tf5-multicoder').version
+            if ($env:CIRCLE_TAG -and $env:CIRCLE_TAG -ne "v$ver") { throw "tag $env:CIRCLE_TAG is not v$ver from Cargo.toml" }
+            $name = "ntj-tf5-multicoder-$ver-windows-x64"
+            $dir = "dist/$name"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            Copy-Item "target/$env:TARGET/release/ntj-tf5-multicoder.exe", "target/$env:TARGET/release/ntj-tf5-multicoder-cli.exe" $dir
+            Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md $dir
+            Copy-Item -Recurse licenses $dir
+            python scripts/third_party.py "$dir/licenses/THIRD-PARTY.txt" $env:TARGET
+            if ($LASTEXITCODE -ne 0) { throw "the licence texts could not be collected" }
+            # Not Compress-Archive: the one of Windows PowerShell 5.1 writes backslashes in the zip's paths. This is Windows' own tar.
+            & "$env:SystemRoot\System32\tar.exe" -a -c -f "dist/$name.zip" -C dist $name
+            if ($LASTEXITCODE -ne 0) { throw "the zip could not be written" }
+            (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower() + "  $name.zip" | Out-File -Encoding ascii "dist/$name.zip.sha256"
+            New-Item -ItemType Directory -Force artifacts | Out-Null
+            Copy-Item "dist/$name.zip", "dist/$name.zip.sha256" artifacts
+      - store_artifacts:
+          path: artifacts
+
+  macos:
+    macos:
+      xcode: 27.2.0
+    resource_class: m4pro.medium
+    environment:
+      CARGO_TERM_COLOR: always
+    steps:
+      - checkout
+      - run:
+          name: Install Rust
+          command: |
+            curl --proto '=https' --tlsv1.2 -sSf https://static.rust-lang.org/rustup/rustup-init.sh |
+              sh -s -- -y --profile minimal --default-toolchain stable --component clippy
+            export PATH="$HOME/.cargo/bin:$PATH"
+            rustup target add aarch64-apple-darwin x86_64-apple-darwin
+            echo 'export PATH="$HOME/.cargo/bin:$PATH"' >>"$BASH_ENV"
+            echo 'export GITHUB_SHA="$CIRCLE_SHA1"' >>"$BASH_ENV"
+      - run:
+          name: Clippy
+          no_output_timeout: 15m
+          command: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run:
+          name: Test
+          when: always
+          no_output_timeout: 15m
+          command: cargo test --locked --workspace --no-fail-fast
+      # What the Core Audio tests leave out here (no permission, no BlackHole) is hidden unless the output is shown.
+      - run:
+          name: Show what the Core Audio tests skip
+          when: always
+          no_output_timeout: 5m
+          command: cargo test --locked --test coreaudio -- --nocapture
+      # These runners have Apple processors only. The Intel build is checked and tried through Rosetta, and fails without it.
+      - run:
+          name: Install Rosetta
+          when: always
+          no_output_timeout: 10m
+          command: |
+            arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+            arch -x86_64 /usr/bin/true
+      - run:
+          name: Clippy (Intel)
+          when: always
+          no_output_timeout: 15m
+          command: cargo clippy --locked --workspace --all-targets --target x86_64-apple-darwin -- -D warnings
+      - run:
+          name: Test (Intel, through Rosetta)
+          when: always
+          no_output_timeout: 15m
+          command: cargo test --locked --workspace --no-fail-fast --target x86_64-apple-darwin
+
+# Each job entry has a tag filter: without it CircleCI makes no job for a run on a tag. A pushed tag still runs nothing:
+# target is "none" then, and no workflow matches.
+workflows:
+  windows:
+    when:
+      or:
+        - equal: ["windows", << pipeline.parameters.target >>]
+        - equal: ["all", << pipeline.parameters.target >>]
+    jobs:
+      - windows:
+          filters: {tags: {only: /.*/}}
+  macos:
+    when:
+      or:
+        - equal: ["macos", << pipeline.parameters.target >>]
+        - equal: ["all", << pipeline.parameters.target >>]
+    jobs:
+      - macos:
+          filters: {tags: {only: /.*/}}
