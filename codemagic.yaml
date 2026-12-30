@@ -1,0 +1,72 @@
+# Codemagic CI: the macOS universal package build. This repository is public: GitHub (.github/workflows/build.yml) stays the
+# main run and makes the releases; this is the second option. The macOS tests are in .circleci/config.yml.
+#
+# Manual-only because of cost: there is deliberately NO `triggering` section (no push, tag, pull request or schedule
+# triggers), so a build only starts from "Start new build" in the Codemagic web app or from the REST API.
+#
+# Artifacts only: the zip and its checksum. Nothing is published or released, and no secret, variable group or signing
+# identity is needed (scripts/package_macos.sh signs ad hoc, "-").
+workflows:
+  macos-package:
+    name: macOS universal package
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: 27.2 # fixed, the same as in .circleci/config.yml; raise it on purpose
+      vars:
+        CARGO_TERM_COLOR: always
+    scripts:
+      - name: Install Rust
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://static.rust-lang.org/rustup/rustup-init.sh |
+            sh -s -- -y --profile minimal --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          echo "PATH=$PATH" >>"$CM_ENV"
+      # The machines have Apple processors only. The Intel half of the app is tried through Rosetta, and the build fails without it.
+      - name: Install Rosetta
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+          arch -x86_64 /usr/bin/true
+      - name: Build and package
+        # scripts/version.py and scripts/package_macos.sh speak GitHub's variables. On a tag the version in Cargo.toml must match.
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [ -n "${CM_TAG:-}" ]; then
+            export GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$CM_TAG"
+          else
+            export GITHUB_REF_TYPE=branch GITHUB_REF_NAME="${CM_BRANCH:-}"
+          fi
+          GITHUB_OUTPUT=$(mktemp)
+          export GITHUB_OUTPUT
+          scripts/package_macos.sh
+          name=$(sed -n 's/^name=//p' "$GITHUB_OUTPUT")
+          [ -n "$name" ]
+          echo "NAME=$name" >>"$CM_ENV"
+      # From the zip, as a user gets it.
+      - name: Try the finished programs
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          ditto -x -k "dist/$NAME.zip" "$tmp/unpacked"
+          app="$tmp/unpacked/$NAME/TF5 Multicoder.app"
+          codesign --verify --strict "$app"
+          lipo "$app/Contents/MacOS/ntj-tf5-multicoder" -verify_arch arm64 x86_64
+          scripts/try_program.sh "$app/Contents/MacOS"
+          arch -x86_64 "$app/Contents/MacOS/ntj-tf5-multicoder-cli" record --driver "Test signal (no mixer)" \
+            --out "$tmp/intel" --seconds 5
+      # Only a package that passed the try above becomes an artifact.
+      - name: Collect the package
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir artifacts
+          cp "dist/$NAME.zip" "dist/$NAME.zip.sha256" artifacts/
+    artifacts:
+      - artifacts/*
