@@ -204,6 +204,12 @@ The design is in [docs/design.md](https://github.com/ntjapps/ntj-tf5-multicoder/
 `gh workflow run build.yml --ref <branch> -f scope=check` for lints and tests, `scope=full` also for the packages of
 all systems. On Linux the build needs `libasound2-dev` and `pkg-config`.
 
+CircleCI (`.circleci/config.yml`) can do the Windows and macOS checks and packages too. It is manual-only, because minutes cost
+money: in the CircleCI web app, open the project, choose **Trigger Pipeline** and the branch, add the parameter `target` =
+`windows`, `macos` or `all`, then **Run Pipeline**. A tag is started through the CircleCI API. Estimated, not measured:
+Windows about 1,200 credits, macOS about 4,000. The zips are job artifacts and, like the logs, public. Releases still come from
+GitHub.
+
 ## Licence
 
 Apache-2.0. This program uses [LAME](https://lame.sourceforge.io), covered by the LGPL; see
