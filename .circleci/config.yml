@@ -1,10 +1,11 @@
-# Windows and macOS only; Linux and releases stay with .github/workflows/build.yml.
+# Windows tests and packages, and macOS tests (no packaging: the macOS package is built by codemagic.yaml). This repository
+# is public: GitHub (.github/workflows/build.yml) stays the main run, with Linux and the releases; this is the second option.
 # Manual only, because minutes cost money: nothing runs on a push or on a schedule (target is "none" then, and no workflow matches).
 # Start it in the CircleCI web app: the project > Trigger Pipeline > choose the branch > Add +, parameter "target" = windows, macos
 # or all > Run Pipeline. A tag vX.Y.Z (equal to the version in Cargo.toml) is started through the CircleCI API.
-# Credits, estimated, not measured: windows about 30 min x 40 = 1,200; macos about 20 min x 200 = 4,000; all about 5,200.
+# Credits, estimated, not measured: windows about 30 min x 40 = 1,200; macos up to about 20 min x 200 = 4,000; all up to 5,200.
 # The Free plan has 30,000 a month in total and stops a job after 1 hour.
-# Logs and artifacts are public, as this repository is. Each job checks first, then packages; the zips are job artifacts.
+# Logs and artifacts are public, as this repository is. The windows job checks first, then packages; its zip is a job artifact.
 version: 2.1
 
 parameters:
@@ -179,43 +180,6 @@ jobs:
           when: always
           no_output_timeout: 15m
           command: cargo test --locked --workspace --no-fail-fast --target x86_64-apple-darwin
-      - run:
-          name: Build and package
-          no_output_timeout: 20m
-          # scripts/version.py and scripts/package_macos.sh speak GitHub's variables.
-          command: |
-            if [ -n "${CIRCLE_TAG:-}" ]; then
-              export GITHUB_REF_TYPE=tag GITHUB_REF_NAME="$CIRCLE_TAG"
-            else
-              export GITHUB_REF_TYPE=branch GITHUB_REF_NAME="${CIRCLE_BRANCH:-}"
-            fi
-            GITHUB_OUTPUT=$(mktemp)
-            export GITHUB_OUTPUT
-            scripts/package_macos.sh
-            name=$(sed -n 's/^name=//p' "$GITHUB_OUTPUT")
-            [ -n "$name" ]
-            echo "export NAME='$name'" >>"$BASH_ENV"
-      # From the zip, as a user gets it.
-      - run:
-          name: Try the finished programs
-          no_output_timeout: 5m
-          command: |
-            set -euo pipefail
-            tmp=$(mktemp -d)
-            ditto -x -k "dist/$NAME.zip" "$tmp/unpacked"
-            app="$tmp/unpacked/$NAME/TF5 Multicoder.app"
-            codesign --verify --strict "$app"
-            lipo "$app/Contents/MacOS/ntj-tf5-multicoder" -verify_arch arm64 x86_64
-            scripts/try_program.sh "$app/Contents/MacOS"
-            arch -x86_64 "$app/Contents/MacOS/ntj-tf5-multicoder-cli" record --driver "Test signal (no mixer)" \
-              --out "$tmp/intel" --seconds 5
-      - run:
-          name: Collect the package
-          command: |
-            mkdir artifacts
-            cp "dist/$NAME.zip" "dist/$NAME.zip.sha256" artifacts/
-      - store_artifacts:
-          path: artifacts
 
 workflows:
   windows:

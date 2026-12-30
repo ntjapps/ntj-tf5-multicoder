@@ -200,15 +200,19 @@ The settings are in `%APPDATA%\ntj-tf5-multicoder` on Windows, `~/Library/Applic
 
 ## For developers
 
-The design is in [docs/design.md](https://github.com/ntjapps/ntj-tf5-multicoder/blob/main/docs/design.md). The build runs on GitHub, started by hand:
-`gh workflow run build.yml --ref <branch> -f scope=check` for lints and tests, `scope=full` also for the packages of
-all systems. On Linux the build needs `libasound2-dev` and `pkg-config`.
+The design is in [docs/design.md](https://github.com/ntjapps/ntj-tf5-multicoder/blob/main/docs/design.md). The main build runs on
+GitHub Actions with GitHub-hosted runners, started by hand: `gh workflow run build.yml --ref <branch> -f scope=check` for lints
+and tests, `scope=full` also for the packages of all systems. Releases come from there. On Linux the build needs
+`libasound2-dev` and `pkg-config`.
 
-CircleCI (`.circleci/config.yml`) can do the Windows and macOS checks and packages too. It is manual-only, because minutes cost
-money: in the CircleCI web app, open the project, choose **Trigger Pipeline** and the branch, add the parameter `target` =
-`windows`, `macos` or `all`, then **Run Pipeline**. A tag is started through the CircleCI API. Estimated, not measured:
-Windows about 1,200 credits, macOS about 4,000. The zips are job artifacts and, like the logs, public. Releases still come from
-GitHub.
+Codemagic and CircleCI are the second option for Windows and macOS, also started by hand only:
+
+- **macOS package:** Codemagic (`codemagic.yaml`, workflow `macos-package`). In the Codemagic web app choose **Start new build**
+  and the branch. The universal zip and its checksum are build artifacts.
+- **macOS tests, Windows tests and packages:** CircleCI (`.circleci/config.yml`). In the CircleCI web app, open the project, choose
+  **Trigger Pipeline** and the branch, add the parameter `target` = `windows`, `macos` (tests only) or `all`, then **Run
+  Pipeline**. A tag is started through the CircleCI API. Estimated, not measured: Windows about 1,200 credits, macOS up to about
+  4,000. The Windows zip is a job artifact and, like the logs, public.
 
 ## Licence
 
