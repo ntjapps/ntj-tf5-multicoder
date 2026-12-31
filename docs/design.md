@@ -281,6 +281,14 @@ The engine is not owned by the window, so the files can be finished from outside
 
 Settings that could not be read are never written over: the old file is kept beside the new one.
 
+## MCP server
+
+`mcp` is a read-only MCP server over stdio (`src/mcp/`), for debugging with the settings file and the take folders. It claims no
+driver, takes no raised priority and reads little, so that it may run during a take. It must not call what writes while it reads:
+`Settings::load` renames a damaged file and `disk::look` may make a folder. Every result and error is redacted at one place. It
+reads `take.txt`: a change of what the engine writes there needs the same change in `src/mcp/take_txt.rs`.
+`src/mcp/protocol.rs` is the same code as in the project tetherlink.
+
 ## Not in this version
 
 Playback, mixing, editing, reading channel names from the console, code signing and notarising, Linux on ARM.

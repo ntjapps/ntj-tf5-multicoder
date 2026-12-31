@@ -198,6 +198,23 @@ unseen; `pkill -f 'ntj-tf5-multicoder$'` finishes its files.
 The settings are in `%APPDATA%\ntj-tf5-multicoder` on Windows, `~/Library/Application Support/ntj-tf5-multicoder` on macOS and
 `~/.config/ntj-tf5-multicoder` on Linux.
 
+### Debugging with an MCP client
+
+`ntj-tf5-multicoder-cli mcp` is a read-only server for an MCP client such as Claude Code, over standard input and output. It opens
+no port and no device and writes no file, so it may run during a recording. It has three tools: `settings_summary`,
+`list_takes` and `take_report` (what `take.txt` says, and what can be seen to be wrong with the files).
+
+```
+claude mcp add --scope local tf5-multicoder-debug -- /path/to/ntj-tf5-multicoder-cli mcp
+```
+
+It looks in the folders of your settings. If you never chose a recording folder, or to look at takes copied from another PC, add
+`--takes <folder>`, once for each folder. For a build of this repository, `.mcp.json` starts it.
+
+No result has the OBS password, an OBS address on another computer, the alert address, a folder path or the name of your user
+folder. When the settings file is there but cannot be read, `list_takes` and `take_report` refuse, also with `--takes`, because
+what to hide is not known. **Channel names are part of file names and events and are sent to the client**, as is what else `take.txt` says.
+
 ## For developers
 
 The design is in [docs/design.md](https://github.com/ntjapps/ntj-tf5-multicoder/blob/main/docs/design.md). The main build runs on
