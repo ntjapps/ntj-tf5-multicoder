@@ -19,6 +19,8 @@ This applies to every account, session, model and subagent, and it overrides any
 - This repository is public. No private names, addresses, host names, local paths or secrets in files, commits or logs.
 - No Steinberg SDK code, headers or text. The ASIO interface in `src/asio/abi.rs` is our own.
 - The audio callback does not allocate, lock, log, touch files or panic.
+- `ntj-tf5-multicoder-cli mcp` (`src/mcp/`) is read-only and may run during a take: no driver, no claim, no file written, every
+  result redacted. A change to what `take.txt` says needs `src/mcp/take_txt.rs`; `src/mcp/protocol.rs` is also in tetherlink.
 - `mp3lame-sys` stays at 0.2.0 (LAME 4.0): 0.2.1 encodes at half the speed. LAME is LGPL: keep `THIRD_PARTY_NOTICES.md` and `licenses/`.
 - Never set `RUSTFLAGS`: it replaces `.cargo/config.toml`, and the program would need the Visual C++ runtime.
 - Every `unsafe` block has a `SAFETY` comment. Text for the user is short, plain English.

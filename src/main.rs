@@ -68,6 +68,12 @@ enum Action {
         #[arg(long, hide = true, default_value_t = check::LENGTH.as_secs(), value_parser = clap::value_parser!(u64).range(1..=600))]
         seconds: u64,
     },
+    /// A read-only MCP server over stdio, for debugging with an MCP client
+    Mcp {
+        /// A folder with takes, in place of the folders in the settings; may be given more than once
+        #[arg(long)]
+        takes: Vec<PathBuf>,
+    },
 }
 
 /// What is recorded, and where.
@@ -202,6 +208,8 @@ fn main() -> ExitCode {
             let (driver, config) = what.split();
             run_check(driver, config, Duration::from_secs(seconds))
         }
+        // No driver, no claim and no raised priority: it may run while a take is recorded.
+        Action::Mcp { takes } => multicoder::mcp::run(takes).context("the MCP server").map(|()| true),
     };
     let code = match result {
         Ok(true) => ExitCode::SUCCESS,
