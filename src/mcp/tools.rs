@@ -184,6 +184,13 @@ impl Tools {
     /// The take folders, and a note when one of them is not known.
     fn roots(&self, loaded: &Loaded) -> Result<(Vec<Root>, Option<&'static str>), String> {
         let settings = loaded.settings.as_ref();
+        // A settings file that is there but not read holds values that nothing could hide, also with --takes.
+        if settings.is_none() && loaded.state != "missing" {
+            return Err(format!(
+                "the settings file is {}: what to hide is not known, so no take is shown; mend or remove the file",
+                loaded.state
+            ));
+        }
         let copy = settings.and_then(|settings| settings.copy_folder.as_ref());
         let mut roots: Vec<Root> = Vec::new();
         let mut add = |path: &PathBuf, copy: bool| {
@@ -570,10 +577,35 @@ mod tests {
         assert!(!failed);
         assert_eq!(summary, json!({"file": "damaged (line 3)"}));
         let (error, failed) = call(&tools, "list_takes", json!({}));
-        assert!(failed && error["error"].as_str().unwrap().contains("--takes"), "{error}");
+        assert!(failed && error["error"].as_str().unwrap().contains("damaged (line 3)"), "{error}");
         assert!(!error.to_string().contains(PASSWORD));
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn with_a_damaged_settings_file_no_take_is_shown_even_from_a_given_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let takes = dir.path().join("takes");
+        take(&takes, "t", &[], &format!("[0:00:01.000] {PASSWORD} at {HOST}\n{END}"));
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, format!("[obs]\nhost = '{HOST}'\npassword = \"{PASSWORD}\n")).unwrap();
+        let tools = Tools { settings: Some(path.clone()), takes: vec![takes.clone()] };
+        for (tool, args) in [("list_takes", json!({})), ("take_report", json!({"take_id": "0:t"}))] {
+            let (error, failed) = call(&tools, tool, args);
+            assert!(failed && error["error"].as_str().unwrap().contains("damaged (line 3)"), "{tool}: {error}");
+            for secret in [PASSWORD, HOST] {
+                assert!(!error.to_string().contains(secret), "{error}");
+            }
+        }
+        // A file that is too large is not read either.
+        fs::write(&path, "#\n".repeat(1 << 20)).unwrap();
+        let (error, failed) = call(&tools, "take_report", json!({"take_id": "0:t"}));
+        assert!(failed && error["error"].as_str().unwrap().contains("not readable"), "{error}");
+        // Without the file there is nothing to hide, and the given folder is read.
+        fs::remove_file(&path).unwrap();
+        let (list, failed) = call(&tools, "list_takes", json!({}));
+        assert!(!failed, "{list}");
     }
 
     #[test]

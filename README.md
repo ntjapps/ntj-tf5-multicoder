@@ -212,7 +212,8 @@ It looks in the folders of your settings. If you never chose a recording folder,
 `--takes <folder>`, once for each folder. For a build of this repository, `.mcp.json` starts it.
 
 No result has the OBS password, an OBS address on another computer, the alert address, a folder path or the name of your user
-folder. **Channel names are part of file names and events and are sent to the client**, as is what else `take.txt` says.
+folder. When the settings file is there but cannot be read, `list_takes` and `take_report` refuse, also with `--takes`, because
+what to hide is not known. **Channel names are part of file names and events and are sent to the client**, as is what else `take.txt` says.
 
 ## For developers
 

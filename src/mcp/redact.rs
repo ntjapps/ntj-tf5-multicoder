@@ -106,6 +106,8 @@ fn hide_user_folders(text: &str) -> String {
         if start < done {
             continue;
         }
+        // `{:?}` doubles the backslashes: the name begins after all of them.
+        let start = text.len() - text[start..].trim_start_matches(['\\', '/']).len();
         let name = &text[start..];
         let length = name.find(['\\', '/', '"']).unwrap_or(name.len());
         out.push_str(&text[done..start]);
@@ -137,6 +139,8 @@ mod tests {
             ("ask anna.example+x@invented.example.", "ask [email]."),
             (r"D: C:\Users\Anna Example\Music\takes", r"D: C:\Users\[user]\Music\takes"),
             ("/home/anna/takes and /Users/anna", "/home/[user]/takes and /Users/[user]"),
+            (r"C:\\Users\\Anna\\x", r"C:\\Users\\[user]\\x"),
+            ("/home//anna/takes", "/home//[user]/takes"),
         ] {
             assert_eq!(redact(given, &[]), shown, "{given:?}");
         }
