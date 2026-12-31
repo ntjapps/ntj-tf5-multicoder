@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "tf5-multicoder-debug": {
+      "type": "stdio",
+      "command": "${TF5_MULTICODER_CLI:-target/release/ntj-tf5-multicoder-cli}",
+      "args": ["mcp"]
+    }
+  }
+}

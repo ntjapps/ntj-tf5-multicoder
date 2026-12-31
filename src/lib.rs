@@ -14,6 +14,7 @@ pub mod coreaudio;
 pub mod disk;
 pub mod engine;
 pub mod free_space;
+pub mod mcp;
 pub mod names;
 pub mod obs;
 pub mod platform;
